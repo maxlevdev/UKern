@@ -122,6 +122,23 @@ bool vm_copy_to_user(const vm_space_t *space, u64 dst, const void *src, usize n)
 bool vm_kernel_stack_alloc(u64 *pa_out, u64 *va_out);
 bool vm_kernel_stack_free(u64 pa, u64 va); /* caller must no longer execute on it */
 
+/* ---- bounded ELF64 ET_EXEC loader and System V initial user stack ---- */
+#define ELF64_MAX_ARGC 8U
+#define ELF64_STACK_PAGES 4U
+typedef struct {
+    u64 entry;
+    u64 stack_pointer;
+    u64 image_low;
+    u64 image_high;
+    u32 load_segments;
+    u32 image_pages;
+    u32 stack_pages;
+} user_image_t;
+bool elf64_load(vm_space_t *space, const void *file, usize file_size,
+                user_image_t *image);
+bool elf64_build_stack(vm_space_t *space, user_image_t *image,
+                       const char *const argv[], u32 argc);
+
 /* ---- ACPI MADT and APIC platform description ---- */
 #define ACPI_MAX_IOAPICS 4
 #define ACPI_MAX_ISO 16

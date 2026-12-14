@@ -21,12 +21,49 @@ boot_start:
     movw $0x7c00, %sp
     movb %dl, boot_drive
 
-    /* BIOS INT 13h extensions: one bounded read into 0x10000. */
+    /* BIOS INT 13h extensions: stream the kernel into a contiguous staging
+       window in chunks of at most 120 sectors (below the 64 KiB DMA boundary). */
+    movw $(KERNEL_SECTORS), sectors_remaining
+    movw $0x1000, load_segment
+    movw $1, current_lba
+    movw $0, current_lba+2
+    movw $0, current_lba+4
+    movw $0, current_lba+6
+read_next_chunk:
+    cmpw $0, sectors_remaining
+    je reads_complete
+    movw sectors_remaining, %ax
+    cmpw $120, %ax
+    jbe short_chunk
+    movw $120, chunk_sectors
+    jmp read_chunk
+short_chunk:
+    movw %ax, chunk_sectors
+read_chunk:
+    movw chunk_sectors, %ax
+    movw %ax, disk_packet+2
+    movw load_segment, %ax
+    movw %ax, disk_packet+6
+    movl current_lba, %eax
+    movl %eax, disk_packet+8
+    movl current_lba+4, %eax
+    movl %eax, disk_packet+12
     movw $disk_packet, %si
     movb $0x42, %ah
     movb boot_drive, %dl
     int $0x13
     jc disk_error
+
+    movw chunk_sectors, %ax
+    subw %ax, sectors_remaining
+    addw %ax, current_lba
+    adcw $0, current_lba+2
+    adcw $0, current_lba+4
+    adcw $0, current_lba+6
+    shlw $5, %ax                 /* sectors * 512 bytes / 16-byte paragraphs */
+    addw %ax, load_segment
+    jmp read_next_chunk
+reads_complete:
 
     /* Enable A20 through the fast gate before copying to 1 MiB. */
     inb $0x92, %al
@@ -97,6 +134,15 @@ gdt_descriptor:
 .balign 4
 boot_drive:
     .byte 0
+.balign 2
+sectors_remaining:
+    .word 0
+chunk_sectors:
+    .word 0
+load_segment:
+    .word 0
+current_lba:
+    .quad 0
 .balign 4
 disk_packet:
     .byte 0x10, 0

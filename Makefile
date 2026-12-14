@@ -12,6 +12,11 @@ CFLAGS  := --target=$(TARGET) -std=gnu11 -O2 -g -Wall -Wextra -Werror \
            -fno-stack-protector -fno-asynchronous-unwind-tables \
            -fno-unwind-tables -mcmodel=small
 ASFLAGS := --target=$(TARGET) -g
+USER_CFLAGS := --target=$(TARGET) -std=gnu11 -O2 -Wall -Wextra -Werror \
+               -Iuser -ffreestanding -fno-builtin -fno-pic -fno-pie \
+               -mno-red-zone -mno-sse -mno-mmx -mgeneral-regs-only \
+               -fno-stack-protector -fno-asynchronous-unwind-tables \
+               -fno-unwind-tables -mcmodel=small
 LDFLAGS := -T linker.ld -nostdlib -static --build-id=none \
            -z max-page-size=0x1000 -z noexecstack
 
@@ -21,8 +26,10 @@ OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) \
           $(patsubst %.S,$(BUILD)/%.o,$(S_SRCS))
 TEST_OBJS := $(filter-out $(BUILD)/kernel/main.o $(BUILD)/kernel/lib.o,$(OBJS))
 
-.PHONY: all clean run iso check test help
+.PHONY: all clean run iso check test help user
 all: kernel.elf
+
+user: $(BUILD)/user/user.elf
 
 kernel.elf: $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
@@ -33,6 +40,24 @@ $(BUILD)/%.o: %.c include/ukern.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: %.S
+	@mkdir -p $(@D)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD)/user/main.o: user/main.c user/user.h
+	@mkdir -p $(@D)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(BUILD)/user/start.o: user/start.S
+	@mkdir -p $(@D)
+	$(CC) $(ASFLAGS) -c $< -o $@
+
+$(BUILD)/user/user.elf: $(BUILD)/user/main.o $(BUILD)/user/start.o user/linker.ld
+	$(LD) -T user/linker.ld -nostdlib -static --build-id=none \
+		-z max-page-size=0x1000 -z noexecstack -o $@ \
+		$(BUILD)/user/start.o $(BUILD)/user/main.o
+	@llvm-readelf -h -l $@ | grep -E 'Class:|Machine:|Entry point|LOAD'
+
+$(BUILD)/arch/x86_64/user_blob.o: arch/x86_64/user_blob.S $(BUILD)/user/user.elf
 	@mkdir -p $(@D)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
@@ -112,7 +137,7 @@ test: check $(BUILD)/test/disk.img
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04 >"$$log" 2>&1; rc=$$?; set -e; \
 		cat "$$log"; \
 		if [ "$$rc" -ne 33 ]; then echo "$$mode QEMU failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
-		grep -q "ALL M6 KERNEL SELF-TESTS PASSED" "$$log"; \
+		grep -q "ALL M7 KERNEL SELF-TESTS PASSED" "$$log"; \
 		grep -q "$$expected" "$$log"; \
 		if [ "$$mode" = legacy ]; then grep -q "PASS: legacy PIC/PIT fallback path selected" "$$log"; fi; \
 	done
@@ -129,6 +154,7 @@ clean:
 
 help:
 	@echo "make         - cross-build x86_64 kernel.elf"
+	@echo "make user    - build the freestanding x86-64 user ELF"
 	@echo "make check   - validate Multiboot2 header and ELF"
 	@echo "make test    - boot QEMU xAPIC + x2APIC + legacy PIC/PIT and run self-tests"
 	@echo "make run     - run kernel in QEMU (serial on stdio)"

@@ -21,12 +21,14 @@ def main() -> None:
         raise SystemExit(f"boot sector must be exactly {SECTOR} bytes (got {len(boot)})")
     if boot[510:512] != b"\x55\xaa":
         raise SystemExit("boot sector signature is missing")
-    if not kernel or len(kernel) > 64 * 1024:
-        raise SystemExit("test loader supports kernel payloads from 1 to 65536 bytes")
+    # The test BIOS loader streams at most 120 sectors per request into the
+    # 0x10000..0x90000 staging window before copying the image to 1 MiB.
+    if not kernel or len(kernel) > 512 * 1024:
+        raise SystemExit("test loader supports kernel payloads from 1 to 524288 bytes")
 
     sectors = (len(kernel) + SECTOR - 1) // SECTOR
-    if sectors > 127:
-        raise SystemExit("kernel payload exceeds one BIOS extended-read request")
+    if sectors > 1024:
+        raise SystemExit("kernel payload exceeds the 512 KiB staging window")
 
     image = bytearray(IMAGE_BYTES)
     image[:SECTOR] = boot

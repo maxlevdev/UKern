@@ -1,11 +1,9 @@
 #include "ukern.h"
 
 #define TIMER_TEST_TICKS 40
-extern const u8 user_test_blob_start[], user_test_blob_end[];
-extern u8 user_test_handle_imm[], user_test_message_imm[];
-extern u8 user_test_send_handle_imm[], user_test_send_message_imm[];
-extern u8 user_test_recv_handle_imm[], user_test_recv_message_imm[];
+extern const u8 user_app_elf_start[], user_app_elf_end[];
 
+static u8 bad_elf_buffer[32768];
 static endpoint_t ep_request = ENDPOINT_INIT;
 static endpoint_t ep_reply = ENDPOINT_INIT;
 static endpoint_t ep_user = ENDPOINT_INIT;
@@ -95,9 +93,27 @@ static void cpu_bound_worker(void *arg) {
     ++workers_done;
 }
 
+static void expect_elf_rejected(vm_space_t *space, const void *file,
+                                usize size, const char *case_name) {
+    u64 free_before=pmm_free_pages();
+    user_image_t rejected_image;
+    if (elf64_load(space,file,size,&rejected_image))
+        panic("ELF loader accepted invalid image: %s",case_name);
+    if (pmm_free_pages()!=free_before)
+        panic("ELF rejection leaked physical pages: %s",case_name);
+}
+
+static void format_hex_argument(u64 value, char out[19]) {
+    static const char digits[] = "0123456789abcdef";
+    out[0] = '0'; out[1] = 'x';
+    for (u32 i = 0; i < 16; ++i)
+        out[2 + i] = digits[(value >> ((15 - i) * 4)) & 0xf];
+    out[18] = '\0';
+}
+
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M6\n");
+    kprintf("\nukern x86_64 microkernel / milestone M7\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
@@ -238,16 +254,53 @@ void kmain(u64 mbi) {
                            &domain_args[1], space_b);
     if (vm_space_destroy(space_a) || vm_space_destroy(space_b)) panic("address space destroyed while live threads still reference it");
     kprintf("[test] PASS: address-space destroy rejects live thread references\n");
-    vm_space_t *user_space=NULL; if (!vm_space_create(&user_space)) panic("cannot create CPL3 test space");
-    const u64 user_code_va=VM_USER_BASE+0x01000000ULL, user_stack_va=VM_USER_BASE+0x01002000ULL;
-    const u64 user_message_va=VM_USER_BASE+0x01004000ULL;
-    u64 code_pa=0, stack_pa=0, message_pa=0; usize blob=(usize)(user_test_blob_end-user_test_blob_start);
-    if (!blob || blob>PAGE_SIZE || !vm_space_map_new(user_space,user_code_va,VM_USER|VM_EXEC,&code_pa) || !vm_space_map_new(user_space,user_stack_va,VM_USER|VM_WRITE,&stack_pa) || !vm_space_map_new(user_space,user_message_va,VM_USER|VM_WRITE,&message_pa)) panic("cannot map CPL3 code/stack/message");
-    memcpy((void *)code_pa,user_test_blob_start,blob);
-    msg_t user_message={.label=0xcafe,.w={0x1122334455667788ULL,0x99,0xaa,0xbb}};
-    memcpy((void *)message_pa,&user_message,sizeof(user_message));
-    thread_t *user_thread=thread_create_user("ring3-smoke",user_space,user_code_va,user_stack_va+PAGE_SIZE-16);
-    if (!user_thread) panic("cannot create CPL3 thread");
+    vm_space_t *user_space=NULL;
+    if (!vm_space_create(&user_space)) panic("cannot create ELF64 test address space");
+    const usize user_elf_size=(usize)(user_app_elf_end-user_app_elf_start);
+    user_image_t user_image;
+    if (user_elf_size < 64 || user_elf_size > sizeof(bad_elf_buffer))
+        panic("embedded user ELF is outside loader test buffer bounds");
+    expect_elf_rejected(user_space,user_app_elf_start,user_elf_size/2,
+                        "truncated PT_LOAD payload");
+    memcpy(bad_elf_buffer,user_app_elf_start,user_elf_size);
+    bad_elf_buffer[0]=0;
+    expect_elf_rejected(user_space,bad_elf_buffer,user_elf_size,"bad ELF magic");
+    memcpy(bad_elf_buffer,user_app_elf_start,user_elf_size);
+    u64 user_phoff=0;
+    memcpy(&user_phoff,bad_elf_buffer+32,sizeof(user_phoff));
+    u32 wx_flags=7; /* PF_R | PF_W | PF_X is forbidden by W^X. */
+    memcpy(bad_elf_buffer+user_phoff+4,&wx_flags,sizeof(wx_flags));
+    expect_elf_rejected(user_space,bad_elf_buffer,user_elf_size,"writable-executable PT_LOAD");
+    memcpy(bad_elf_buffer,user_app_elf_start,user_elf_size);
+    u64 overlapping_vaddr=0x0000008001000000ULL;
+    /* Second program header p_vaddr is phoff + 56 + 16. */
+    memcpy(bad_elf_buffer+user_phoff+56+16,&overlapping_vaddr,sizeof(overlapping_vaddr));
+    expect_elf_rejected(user_space,bad_elf_buffer,user_elf_size,"overlapping PT_LOAD pages");
+    if (!elf64_load(user_space,user_app_elf_start,user_elf_size,&user_image))
+        panic("cannot load embedded x86-64 ELF user application");
+    u64 entry_flags=0, rodata_flags=0, data_flags=0, stack_flags=0;
+    if (user_image.load_segments < 3 || user_image.image_pages < 3 ||
+        !vm_space_translate(user_space,user_image.entry,NULL,&entry_flags) ||
+        !(entry_flags & VM_USER) || !(entry_flags & VM_EXEC) ||
+        (entry_flags & VM_WRITE) ||
+        !vm_space_translate(user_space,user_image.entry+PAGE_SIZE,NULL,&rodata_flags) ||
+        !(rodata_flags & VM_USER) || (rodata_flags & (VM_WRITE|VM_EXEC)) ||
+        !vm_space_translate(user_space,user_image.entry+2*PAGE_SIZE,NULL,&data_flags) ||
+        !(data_flags & VM_USER) || !(data_flags & VM_WRITE) ||
+        (data_flags & VM_EXEC) ||
+        !vm_space_translate(user_space,VM_USER_LIMIT-1,NULL,&stack_flags) ||
+        !(stack_flags & VM_USER) || !(stack_flags & VM_WRITE) ||
+        (stack_flags & VM_EXEC) ||
+        vm_space_translate(user_space,VM_USER_LIMIT-(ELF64_STACK_PAGES+1)*PAGE_SIZE,NULL,NULL) ||
+        vm_space_translate(user_space,user_image.entry-PAGE_SIZE,NULL,NULL))
+        panic("ELF64 PT_LOAD permission or initial stack validation failed");
+    thread_t *user_thread=thread_create_user("elf64-ring3",user_space,
+                                              user_image.entry,user_image.stack_pointer);
+    if (!user_thread) panic("cannot create ELF64 CPL3 thread");
+    kprintf("[test] PASS: ELF64 ET_EXEC validated and loaded: entry=%lx segments=%u image-pages=%u stack-pages=%u\n",
+            user_image.entry,user_image.load_segments,user_image.image_pages,user_image.stack_pages);
+    kprintf("[test] PASS: malformed/truncated/W+X/overlapping ELF rejection leaves PMM unchanged\n");
+    kprintf("[test] PASS: PT_LOAD RX/RW-NX permissions, zeroed BSS and guarded stack layout\n");
 
     cap_table_t *kernel_caps=NULL, *probe_caps=NULL;
     u64 root_handle=0, probe_handle=0, user_send_handle=0, user_recv_handle=0;
@@ -298,38 +351,43 @@ void kmain(u64 mbi) {
         if (!cap_table_destroy(pool_tables[i]))
             panic("cannot destroy capability table pool test slot %u",i);
 
-    memcpy((void *)(code_pa+(u64)(user_test_handle_imm-user_test_blob_start)),
-           &user_send_handle,sizeof(user_send_handle));
-    memcpy((void *)(code_pa+(u64)(user_test_message_imm-user_test_blob_start)),
-           &user_message_va,sizeof(user_message_va));
-    memcpy((void *)(code_pa+(u64)(user_test_send_handle_imm-user_test_blob_start)),
-           &user_send_handle,sizeof(user_send_handle));
-    memcpy((void *)(code_pa+(u64)(user_test_send_message_imm-user_test_blob_start)),
-           &user_message_va,sizeof(user_message_va));
-    memcpy((void *)(code_pa+(u64)(user_test_recv_handle_imm-user_test_blob_start)),
-           &user_recv_handle,sizeof(user_recv_handle));
-    memcpy((void *)(code_pa+(u64)(user_test_recv_message_imm-user_test_blob_start)),
-           &user_message_va,sizeof(user_message_va));
+    char send_argument[19], recv_argument[19], result_argument[19];
+    format_hex_argument(user_send_handle,send_argument);
+    format_hex_argument(user_recv_handle,recv_argument);
+    const u64 user_probe_va=VM_USER_BASE+0x02000000ULL;
+    format_hex_argument(user_probe_va,result_argument);
+    const char *user_argv[] = { "ukern-m7", send_argument, recv_argument, result_argument };
+    if (!elf64_build_stack(user_space,&user_image,user_argv,4))
+        panic("cannot build System V user initial stack");
+    user_thread->frame->rsp=user_image.stack_pointer;
+
+    /* Retain copyin/copyout regression tests on a dedicated writable user page. */
+    u64 user_probe_pa=0;
+    if (!vm_space_map_new(user_space,user_probe_va,VM_USER|VM_WRITE,&user_probe_pa) ||
+        !user_probe_pa)
+        panic("cannot allocate user copy validation page");
+    msg_t user_message={.label=0xcafe,.w={0x1122334455667788ULL,0x99,0xaa,0xbb}};
+    memcpy((void *)user_probe_pa,&user_message,sizeof(user_message));
     msg_t copy_probe;
-    if (!vm_copy_from_user(user_space,&copy_probe,user_message_va,sizeof(copy_probe)) ||
+    if (!vm_copy_from_user(user_space,&copy_probe,user_probe_va,sizeof(copy_probe)) ||
         copy_probe.label!=user_message.label || copy_probe.w[0]!=user_message.w[0] ||
-        vm_copy_to_user(user_space,user_code_va,&user_message,sizeof(user_message)) ||
-        vm_copy_from_user(user_space,&copy_probe,user_message_va+PAGE_SIZE,sizeof(copy_probe)))
+        vm_copy_to_user(user_space,user_image.entry,&user_message,sizeof(user_message)) ||
+        vm_copy_from_user(user_space,&copy_probe,user_probe_va+PAGE_SIZE,sizeof(copy_probe)))
         panic("user copyin/copyout permission or range validation failed");
     u64 page_end_sentinel = 0x55aa55aa55aa55aaULL;
     u64 page_end_probe = 0;
-    if (!vm_copy_to_user(user_space,user_message_va+PAGE_SIZE-sizeof(u64),
+    if (!vm_copy_to_user(user_space,user_probe_va+PAGE_SIZE-sizeof(u64),
                          &page_end_sentinel,sizeof(page_end_sentinel)) ||
-        vm_copy_to_user(user_space,user_message_va+PAGE_SIZE-sizeof(u64),
+        vm_copy_to_user(user_space,user_probe_va+PAGE_SIZE-sizeof(u64),
                         &user_message,sizeof(user_message)) ||
         !vm_copy_from_user(user_space,&page_end_probe,
-                           user_message_va+PAGE_SIZE-sizeof(u64),sizeof(page_end_probe)) ||
+                           user_probe_va+PAGE_SIZE-sizeof(u64),sizeof(page_end_probe)) ||
         page_end_probe!=page_end_sentinel)
         panic("cross-page user copy preflight allowed a partial write");
 
     thread_create("user-ipc-server",user_server,NULL);
     kprintf("[test] PASS: generation handles, attenuated rights and descendant revocation\n");
-    kprintf("[test] PASS: CPL3 task prepared with RX code, RW/NX stack and user IPC buffer\n");
+    kprintf("[test] PASS: ELF64 user argv, result buffer and generation-bearing endpoint capabilities installed\n");
     timer_start();
 
     /* These loops never yield: timer preemption must progress both address spaces. */
@@ -371,7 +429,7 @@ void kmain(u64 mbi) {
         sched_user_denied_count()!=1 || user_server_label!=0xcafe ||
         user_server_payload!=0x1122334455667788ULL ||
         ep_request.receives != 4 || ep_reply.receives != 4)
-        panic("M6 scheduler/APIC/VM-domain/capability/IPC integration test failed");
+        panic("M7 scheduler/APIC/ELF64/VM-domain/capability/IPC integration test failed");
 
     /* B's final leaf is unmapped and its empty tables are pruned. A retains a
        leaf so destroy() must recursively release its private subtree. */
@@ -383,7 +441,7 @@ void kmain(u64 mbi) {
                           VM_USER, &pa_cleanup) || !pa_cleanup)
         panic("cannot create destroy-path cleanup page");
 
-    if (!vm_copy_from_user(user_space,&copy_probe,user_message_va,sizeof(copy_probe)) ||
+    if (!vm_copy_from_user(user_space,&copy_probe,user_probe_va,sizeof(copy_probe)) ||
         copy_probe.label!=0xcaff || copy_probe.w[0]!=(0x1122334455667788ULL ^ 0xffffffffffffffffULL))
         panic("user IPC reply copyout did not reach user memory");
     if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b) || !vm_space_destroy(user_space))
@@ -392,15 +450,15 @@ void kmain(u64 mbi) {
        guarded-stack arena are reclaimed here. All post-baseline allocations
        (two address spaces, user frames/tables, and two private stacks) net to 0. */
     if (pmm_free_pages() != domain_free_before + 6)
-        panic("M4 physical-page accounting mismatch: before=%lu after=%lu",
+        panic("M7 physical-page accounting mismatch: before=%lu after=%lu",
               domain_free_before, pmm_free_pages());
     kprintf("[test] PASS: unmap prunes empty tables and destroy reclaims private trees\n");
     kprintf("[test] PASS: dead-thread guarded stacks and address-space pages reclaimed\n");
 
     if (!cap_table_destroy(kernel_caps)) panic("cannot destroy kernel test capability table");
-    kprintf("[test] PASS: user IPC send/receive round trip, receive-right denial and copyin/copyout\n");
+    kprintf("[test] PASS: ELF64 user IPC send/receive round trip, receive-right denial and copyin/copyout\n");
     kprintf("[test] PASS: capability table and address-space reclamation\n");
-    kprintf("[test] PASS: Ring 3 IPC roundtrip and exit status=%lx, denied syscalls=%lu\n",sched_user_last_status(),sched_user_denied_count());
-    kprintf("ALL M6 KERNEL SELF-TESTS PASSED\n");
+    kprintf("[test] PASS: Ring 3 ELF64 application IPC roundtrip and exit status=%lx, denied syscalls=%lu\n",sched_user_last_status(),sched_user_denied_count());
+    kprintf("ALL M7 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

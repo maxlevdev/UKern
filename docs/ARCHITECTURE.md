@@ -1,4 +1,4 @@
-# ukern architecture notes — M6
+# ukern architecture notes — M7
 
 ## 1. Boot and shared kernel map
 
@@ -131,11 +131,11 @@ The suite covers:
 - CPL3 task entry and exit, endpoint capability generation/attenuation/revocation, and table/slot capacity rejection.
 - Capability-denied user receive, permitted user send, separate-capability receive, cross-page user-copy preflight and user message copyout.
 
-The current QEMU test passes only when each profile prints `ALL M6 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+The current QEMU test passes only when each profile prints `ALL M7 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
 
 ## 11. Security and implementation limits
 
-M4 initially verified distinct CR3 roots with CPL0 workers. M5 added a real CPL3 smoke task; M6 adds typed endpoint capabilities and a user-to-server IPC round trip. This still is not a safe general-purpose process boundary: there is no ELF loader, per-process fault recovery, or complete object-lifetime and device-capability model.
+M4 initially verified distinct CR3 roots with CPL0 workers. M5 added CPL3 execution, M6 added typed endpoint capabilities and user-to-server IPC, and M7 added a bounded static ELF64 loader. This still is not a safe general-purpose process boundary: there is no per-process fault recovery or complete object-lifetime/device-capability model.
 
 The kernel page-table root still carries the broad 1 GiB identity mapping; the implementation is single-core; PCID and SMP TLB shootdown are not implemented. Address-space and stack pools are fixed-size. GRUB ISO boot is not tested in the current Termux environment.
 
@@ -163,9 +163,11 @@ user stream. Stack reclamation is deferred until execution has moved to another
 kernel stack; the address space is destroyed only after the thread reference is
 gone. QEMU tests cover xAPIC, x2APIC and legacy PIC/PIT profiles.
 
-This is not a complete user process ABI. There is no ELF loader, syscall fast path, per-process exception recovery, or
-SMP TLB shootdown. M6 user buffers are range- and permission-checked by copyin/
-copyout helpers, but a malformed user program can still panic the kernel.
+At the M5 stage this was not a complete user process ABI: there was no ELF
+loader, syscall fast path, per-process exception recovery, or SMP TLB shootdown.
+M6 later added range- and permission-checked copyin/copyout helpers. M7 adds a
+bounded static ELF64 loader, but a malformed user program can still panic the
+kernel because per-process fault recovery remains absent.
 
 ## M6: capability-checked user IPC
 
@@ -195,8 +197,39 @@ Denied capability lookup returns `-13`; invalid user memory returns `-14`; unkno
 
 The M6 user smoke task first attempts receive using a SEND-only endpoint capability and must receive `-EACCES`. It then sends a request to a kernel endpoint server. The server validates the request and sends a transformed reply. The user task receives that reply using a separate RECV-only capability, then exits with status `0x55`. The test verifies the reply was copied into user memory, the denied-call counter incremented once, the server observed the expected request, the capability lineage/revocation checks passed, and the user address space and CSpace are reclaimed.
 
-The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M6 KERNEL SELF-TESTS PASSED`.
+The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M7 KERNEL SELF-TESTS PASSED`.
 
-### M6 limits
+### M6 baseline limits, updated by M7
 
-Only endpoint capabilities are implemented; memory and IRQ capability types are not. Capability transfer is kernel-provisioned rather than carried as IPC metadata. No endpoint close/cancellation/timeout exists. The CSpace is per-thread rather than shared by a process group. ELF loading, syscall fast entry, validated user fault recovery, SMP locks, and TLB shootdown remain future work. A faulting user program can still panic the kernel, so M6 is not a production security boundary.
+Only endpoint capabilities are implemented; memory and IRQ capability types are not. Capability transfer is kernel-provisioned rather than carried as IPC metadata. No endpoint close/cancellation/timeout exists. The CSpace is per-thread rather than shared by a process group. M6 itself had no ELF loader; M7 adds static `ET_EXEC` only. Dynamic ELF loading, relocations, syscall fast entry, validated user fault recovery, SMP locks, and TLB shootdown remain future work. A faulting user program can still panic the kernel, so the overall project is not a production security boundary.
+
+
+## M7: bounded static ELF64 user applications
+
+### Supported ELF profile
+
+The kernel accepts little-endian ELF64 `ET_EXEC` files for `EM_X86_64`. It bounds the program-header table to 16 entries, rejects truncated/out-of-range metadata and arithmetic overflow, and validates that each `PT_LOAD` has a nonzero memory size, `p_filesz <= p_memsz`, readable permissions, supported `PF_R/PF_W/PF_X` flags, matching page/segment alignment, a file-backed region inside the file, and a user virtual range inside the reserved application window. File-backed segment bytes may not overlap the ELF or program-header metadata. PT_LOAD page ranges may not overlap; shared-page segments are deliberately unsupported.
+
+The entry point must lie inside a loadable executable segment. W+X is rejected. `PT_INTERP`, `PT_DYNAMIC`, and `PT_TLS` are rejected; unknown non-loadable program-header types are ignored. This is a static fixed-address loader, not a dynamic ELF runtime.
+
+### PT_LOAD mapping and BSS
+
+The loader creates one owned user mapping per page-rounded load segment. Effective permissions are taken from the ELF program-header flags: executable text is RX, read-only constants are R/NX, and writable state is RW/NX. The PMM returns zero-filled pages, so the `p_memsz - p_filesz` portion naturally forms a zero-initialized BSS tail. Segment file bytes are copied through the kernel's identity-mapped physical window. If mapping or copying fails after allocation, all pages created by the current load attempt are unmapped and returned to PMM.
+
+The implementation caps the loaded image at 256 4 KiB pages. The user image base is above the low reserved region and the upper image boundary is kept separate from the user stack.
+
+### Initial user stack and runtime entry
+
+M7 maps four RW/NX user stack pages at the top of the user VA range and leaves the immediately lower page unmapped as a guard. The stack builder copies NUL-terminated argument strings and creates a System V-style initial stack containing `argc`, `argv[]`, its NULL terminator, an empty `envp`, and a minimal auxiliary vector (`AT_PAGESZ`, `AT_ENTRY`, `AT_NULL`). The resulting stack pointer is 16-byte aligned. It accepts at most eight arguments, each shorter than 128 bytes, with at most 512 total string bytes.
+
+The bundled static user ELF is built from `user/start.S` and `user/main.c`. `_start` consumes `argc/argv`, invokes `user_main`, and uses syscall 1 to exit. The current test app receives generation-bearing SEND and RECV endpoint handles and a user result-buffer address through `argv`. It verifies its `.rodata`, initialized `.data`, and zero-initialized `.bss`, then runs the M6 capability-checked IPC round trip from CPL3.
+
+### Loader and runtime verification
+
+The QEMU integration test checks rejection of a truncated program image, bad ELF magic, a W+X load segment, and overlapping PT_LOAD pages. Each rejection must leave PMM free-page accounting unchanged. A valid image is then loaded and checked for RX, R/NX, and RW/NX mappings, BSS zeroing, user stack mapping, and unmapped guard pages. The actual ELF program is entered through the scheduler's IRETQ path, consumes its arguments, tests denied receive rights, sends and receives a kernel IPC message, writes the returned message to user memory, and exits with status `0x55`.
+
+The test-only BIOS harness now reads the kernel image in chunks of at most 120 sectors into a 512 KiB staging window. It remains a QEMU-only loader and does not prove GRUB or UEFI boot.
+
+### M7 limits
+
+The loader supports only fixed-address static `ET_EXEC`. It does not process relocations, `ET_DYN`, PIE, dynamic interpreters, TLS, or shared libraries. There is no VFS or file-backed demand paging; the sample ELF is embedded in the kernel image for the integration test. Unexpected user exceptions/page faults still panic the kernel. M7 is a verified loader and execution milestone, not a complete process environment or production security boundary.
