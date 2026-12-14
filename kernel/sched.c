@@ -85,14 +85,17 @@ static trapframe_t *schedule_from_frame(trapframe_t *frame, bool timer_preempt) 
     thread_t *previous = cur;
     previous->frame = frame;
 
-    if (timer_preempt && previous->state == T_RUNNING)
+    if (timer_preempt && previous->state == T_RUNNING) {
         previous->state = T_READY;
+        process_thread_ready(previous->process);
+    }
 
     thread_t *next = find_next_ready(previous);
     if (!next)
         panic("scheduler deadlock: no runnable thread (from %s)", previous->name);
 
     next->state = T_RUNNING;
+    process_thread_running(next->process);
     tss_set_kernel_stack(next->id == 0
         ? (u64)boot_stack_top
         : next->stack_va + PAGE_SIZE);
@@ -126,6 +129,7 @@ void yield(void) {
 
     u64 flags = irq_save();
     cur->state = T_READY;
+    process_thread_ready(cur->process);
     __asm__ volatile("int $48" ::: "memory");
     irq_restore(flags);
 }
@@ -136,6 +140,7 @@ void block(void) {
 
     u64 flags = irq_save();
     cur->state = T_BLOCKED;
+    process_thread_blocked(cur->process);
     __asm__ volatile("int $48" ::: "memory");
     irq_restore(flags);
 }
@@ -146,6 +151,7 @@ void unblock(thread_t *t) {
     if (t->state != T_BLOCKED)
         panic("invalid unblock operation for thread %u", t->id);
     t->state = T_READY;
+    process_thread_ready(t->process);
     irq_restore(flags);
 }
 
@@ -309,6 +315,7 @@ trapframe_t *sched_user_syscall(trapframe_t *frame) {
     if (frame->rax == 1) {
         user_last_status = frame->rdi;
         ++user_exit_count;
+        process_thread_exited(cur->process, frame->rdi);
         cur->state = T_DEAD;
         return schedule_from_frame(frame, false);
     }

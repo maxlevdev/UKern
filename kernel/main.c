@@ -2,7 +2,7 @@
 #include "initramfs.h"
 
 #define TIMER_TEST_TICKS 40
-extern const u8 initramfs_start[], initramfs_end[];
+
 
 static u8 bad_elf_buffer[65536];
 static endpoint_t ep_request = ENDPOINT_INIT;
@@ -122,19 +122,43 @@ static void format_hex_argument(u64 value, char out[19]) {
 
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M8\n");
+    kprintf("\nukern x86_64 microkernel / milestone M9\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
     pmm_init(mbi);
 
-    const usize initramfs_size = (usize)(initramfs_end - initramfs_start);
+    boot_module_t initramfs_module;
+    if (boot_module_count() != 1 ||
+        !boot_module_find("initramfs", &initramfs_module) ||
+        initramfs_module.start >= initramfs_module.end ||
+        initramfs_module.end > 0x40000000ULL ||
+        initramfs_module.end - initramfs_module.start > INITRAMFS_MAX_BYTES)
+        panic("Multiboot2 initramfs module was not supplied or is out of range");
+
+    /* Walk allocations across the module's physical window. Every page that
+       intersects the boot module must remain unavailable to the PMM. */
+    u64 module_probe_pages[256];
+    for (u32 i = 0; i < 256; ++i) {
+        u64 pa = pmm_alloc();
+        if (!pa) panic("PMM exhausted during boot-module reservation test");
+        module_probe_pages[i] = pa;
+        if (pa < initramfs_module.end &&
+            initramfs_module.start < pa + PAGE_SIZE)
+            panic("PMM allocated a physical page occupied by the initramfs module");
+    }
+    for (u32 i = 0; i < 256; ++i) pmm_free(module_probe_pages[i]);
+    kprintf("[test] PASS: Multiboot2 module range=%lx..%lx reserved from PMM across 256 allocations\n",
+            initramfs_module.start, initramfs_module.end);
+
+    const u8 *initramfs_data = (const u8 *)initramfs_module.start;
+    const usize initramfs_size = (usize)(initramfs_module.end - initramfs_module.start);
     initramfs_t rootfs = {0};
     if (!initramfs_size ||
-        !initramfs_mount(&rootfs, initramfs_start, initramfs_size))
-        panic("cannot mount embedded CPIO newc initramfs");
+        !initramfs_mount(&rootfs, initramfs_data, initramfs_size))
+        panic("cannot mount Multiboot2 CPIO newc initramfs module");
     initramfs_file_t init_file, motd_file;
-    static const char expected_motd[] = "ukern M8\nRead-only CPIO newc initramfs mounted.\nUser applications are loaded by path through the ELF64 loader.\n";
+    static const char expected_motd[] = "ukern M9\nExternal Multiboot2 CPIO newc initramfs module mounted read-only.\nUser applications are loaded by path and owned by a process lifecycle.\n";
     if (!initramfs_lookup(&rootfs, "/bin/init", &init_file) ||
         (init_file.mode & 0111U) == 0 || init_file.size < 64 ||
         !initramfs_lookup(&rootfs, "etc/motd", &motd_file) ||
@@ -146,25 +170,25 @@ void kmain(u64 mbi) {
         initramfs_lookup(&rootfs, "/missing", &motd_file))
         panic("initramfs path, metadata or read-only file lookup validation failed");
 
-    expect_initramfs_rejected(initramfs_start, initramfs_size - 1,
+    expect_initramfs_rejected(initramfs_data, initramfs_size - 1,
                               "truncated CPIO trailer");
     if (initramfs_size <= sizeof(bad_elf_buffer)) {
-        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer, initramfs_data, initramfs_size);
         bad_elf_buffer[0] = 'X';
         expect_initramfs_rejected(bad_elf_buffer, initramfs_size, "bad CPIO magic");
-        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer, initramfs_data, initramfs_size);
         memcpy(bad_elf_buffer + 22, "zzzzzzzz", 8);
         expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
                                   "non-hexadecimal CPIO field");
-        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer, initramfs_data, initramfs_size);
         memcpy(bad_elf_buffer + 94, "ffffffff", 8);
         expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
                                   "oversized CPIO filename length");
-        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer, initramfs_data, initramfs_size);
         memcpy(bad_elf_buffer + 110, "../", 3);
         expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
                                   "directory traversal entry");
-        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer, initramfs_data, initramfs_size);
         /* The second record is the `etc` directory; aliasing it to `bin` is a duplicate. */
         memcpy(bad_elf_buffer + 116 + 110, "bin\0", 4);
         expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
@@ -354,6 +378,13 @@ void kmain(u64 mbi) {
     thread_t *user_thread=thread_create_user("initramfs-ring3",user_space,
                                               user_image.entry,user_image.stack_pointer);
     if (!user_thread) panic("cannot create ELF64 CPL3 thread");
+    process_t *init_process = NULL;
+    if (!process_adopt_user("init", user_space, user_thread, &init_process) ||
+        process_state(init_process) != P_READY || process_id(init_process) == 0 ||
+        process_live_count() != 1 || process_created_count() != 1)
+        panic("cannot establish user process ownership and initial lifecycle state");
+    kprintf("[test] PASS: process %u owns the user address space and main thread\n",
+            process_id(init_process));
     kprintf("[test] PASS: initramfs /bin/init ELF64 ET_EXEC validated and loaded: entry=%lx segments=%u image-pages=%u stack-pages=%u\n",
             user_image.entry,user_image.load_segments,user_image.image_pages,user_image.stack_pages);
     kprintf("[test] PASS: malformed/truncated/W+X/overlapping ELF rejection leaves PMM unchanged\n");
@@ -463,6 +494,10 @@ void kmain(u64 mbi) {
         panic("scheduler did not return to the kernel CR3");
     if (thread_cap_table(user_thread) != NULL)
         panic("terminated user thread retained its capability table");
+    if (process_state(init_process) != P_EXITED ||
+        process_exit_status(init_process) != 0x55 || process_live_count() != 1)
+        panic("user process did not retain its exit status after thread termination");
+    kprintf("[test] PASS: process state retained EXITED/status=0x55 after stack and CSpace cleanup\n");
     if (!cpu_tables_selftest())
         panic("TSS RSP0 did not follow scheduler-selected kernel stack");
     kprintf("[test] PASS: TSS RSP0 tracks the running thread stack\n");
@@ -486,7 +521,7 @@ void kmain(u64 mbi) {
         sched_user_denied_count()!=1 || user_server_label!=0xcafe ||
         user_server_payload!=0x1122334455667788ULL ||
         ep_request.receives != 4 || ep_reply.receives != 4)
-        panic("M8 scheduler/APIC/initramfs/ELF64/VM-domain/capability/IPC integration test failed");
+        panic("M9 boot-module/process/APIC/initramfs/ELF64/VM-domain/capability/IPC integration test failed");
 
     /* B's final leaf is unmapped and its empty tables are pruned. A retains a
        leaf so destroy() must recursively release its private subtree. */
@@ -501,13 +536,18 @@ void kmain(u64 mbi) {
     if (!vm_copy_from_user(user_space,&copy_probe,user_probe_va,sizeof(copy_probe)) ||
         copy_probe.label!=0xcaff || copy_probe.w[0]!=(0x1122334455667788ULL ^ 0xffffffffffffffffULL))
         panic("user IPC reply copyout did not reach user memory");
-    if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b) || !vm_space_destroy(user_space))
-        panic("address-space destruction refused a quiescent process");
+    if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b))
+        panic("address-space destruction refused a quiescent worker domain");
+    if (process_reap_exited() != 1 || process_state(init_process) != P_FREE ||
+        process_live_count() != 0 || process_reaped_count() != 1 ||
+        user_thread->space != NULL || user_thread->process != NULL)
+        panic("exited process did not release its address space and process slot");
+    kprintf("[test] PASS: process reaper released address space, main-thread link and process slot\n");
     /* Four pre-baseline thread stacks plus the two page-table pages for the
        guarded-stack arena are reclaimed here. All post-baseline allocations
        (two address spaces, user frames/tables, and two private stacks) net to 0. */
     if (pmm_free_pages() != domain_free_before + 6)
-        panic("M8 physical-page accounting mismatch: before=%lu after=%lu",
+        panic("M9 physical-page accounting mismatch: before=%lu after=%lu",
               domain_free_before, pmm_free_pages());
     kprintf("[test] PASS: unmap prunes empty tables and destroy reclaims private trees\n");
     kprintf("[test] PASS: dead-thread guarded stacks and address-space pages reclaimed\n");
@@ -516,6 +556,6 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: ELF64 user IPC send/receive round trip, receive-right denial and copyin/copyout\n");
     kprintf("[test] PASS: capability table and address-space reclamation\n");
     kprintf("[test] PASS: Ring 3 ELF64 application IPC roundtrip and exit status=%lx, denied syscalls=%lu\n",sched_user_last_status(),sched_user_denied_count());
-    kprintf("ALL M8 KERNEL SELF-TESTS PASSED\n");
+    kprintf("ALL M9 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

@@ -1,4 +1,4 @@
-# ukern architecture notes — M7
+# ukern architecture notes — M9
 
 ## 1. Boot and shared kernel map
 
@@ -131,7 +131,7 @@ The suite covers:
 - CPL3 task entry and exit, endpoint capability generation/attenuation/revocation, and table/slot capacity rejection.
 - Capability-denied user receive, permitted user send, separate-capability receive, cross-page user-copy preflight and user message copyout.
 
-The current QEMU test passes only when each profile prints `ALL M8 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+The current QEMU test passes only when each profile prints `ALL M9 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
 
 ## 11. Security and implementation limits
 
@@ -197,7 +197,7 @@ Denied capability lookup returns `-13`; invalid user memory returns `-14`; unkno
 
 The M6 user smoke task first attempts receive using a SEND-only endpoint capability and must receive `-EACCES`. It then sends a request to a kernel endpoint server. The server validates the request and sends a transformed reply. The user task receives that reply using a separate RECV-only capability, then exits with status `0x55`. The test verifies the reply was copied into user memory, the denied-call counter incremented once, the server observed the expected request, the capability lineage/revocation checks passed, and the user address space and CSpace are reclaimed.
 
-The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M8 KERNEL SELF-TESTS PASSED`.
+The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M9 KERNEL SELF-TESTS PASSED`.
 
 ### M6 baseline limits, updated by M7
 
@@ -235,28 +235,40 @@ The test-only BIOS harness now reads the kernel image in chunks of at most 120 s
 The loader supports only fixed-address static `ET_EXEC`. It does not process relocations, `ET_DYN`, PIE, dynamic interpreters, TLS, or shared libraries. There is no VFS or file-backed demand paging; the sample ELF is embedded in the kernel image for the integration test. Unexpected user exceptions/page faults still panic the kernel. M7 is a verified loader and execution milestone, not a complete process environment or production security boundary.
 
 
-## 12. M8 read-only CPIO newc initramfs
+## 12. M8/M9 read-only CPIO initramfs and external Multiboot2 module
 
-### Build and placement
+### Archive build and parser contract
 
-The cross-build produces a standalone static user ELF at `.build/user/user.elf`. `tools/mkinitramfs.py` packages it as `bin/init` together with `etc/motd` and the required parent directories in a deterministic CPIO `newc` archive. `tools/check_initramfs.py` independently validates the result. `arch/x86_64/initramfs_blob.S` places the archive in `.rodata.initramfs`; the linker includes it in the kernel's read-only/NX region. The old direct `user.elf` embedding object was removed.
+The cross-build produces `.build/user/user.elf`. `tools/mkinitramfs.py` packages it as `bin/init` with `etc/motd` and required parent directories in deterministic CPIO `newc` format. `tools/check_initramfs.py` independently validates the archive. The kernel parser accepts `070701` only and validates the 110-byte header, all thirteen hexadecimal fields, zero `c_check`, filename termination, 4-byte alignment, payload bounds, entry types, canonical relative paths, duplicate names, entry limit and `TRAILER!!!` termination.
 
-This is intentionally an embedded archive in M8. The kernel does not yet consume a separate Multiboot2 module or reserve a module's physical range from the boot memory map. Because the archive is part of `_kernel_start.._kernel_end`, the existing PMM kernel-image reservation also protects it from allocation.
+The parser is read-only and allocation-free. Its limits are 4 MiB per archive, 64 non-trailer entries and 255 bytes per path. Regular files and directories are supported; symlinks, hard-link semantics, devices, sockets, FIFOs, `070702` CRC archives, archive mutation, directory enumeration and file descriptors are not. `initramfs_lookup()` accepts canonical absolute or relative paths and returns a borrowed pointer into the mounted archive for regular files.
 
-### Parser contract
+### External module handoff
 
-`initramfs_mount()` validates the complete archive before publishing a mounted view. It supports CPIO `070701` only. It validates the 110-byte header, all 13 hexadecimal fields used by newc, zero `c_check`, filename size and NUL termination, 4-byte name/data alignment, file payload bounds, file type, canonical relative path, duplicate names, entry-count limit and `TRAILER!!!` termination. Arithmetic helpers check additions and alignment before pointer use.
+M9 removes `arch/x86_64/initramfs_blob.S` and all archive bytes from the kernel's `.rodata`. The Multiboot2 bootloader supplies a type-3 module tag whose command line is exactly `initramfs`. `pmm_init()` bounds the tag and name, rejects empty/reversed/out-of-window ranges, verifies that the complete module lies in a usable type-1 memory-map region, rejects overlap with the kernel image, the MBI, or another module, and reserves every physical page intersecting the module before `pmm_alloc()` is enabled. The implementation stores at most eight modules and 63 command-line bytes per module.
 
-The parser is read-only and allocation-free. Limits are 4 MiB per archive, 64 non-trailer entries and 255 bytes per path. Supported inode types are regular files and directories; directories must have empty payloads. Symlinks, hard-link semantics, devices, sockets, FIFOs and `070702` CRC archives are outside the supported profile.
+The kernel then mounts the archive by its physical start/end range, looks up `/etc/motd` and `/bin/init`, checks the expected metadata and contents, and passes the ELF bytes to the existing M7 loader. The archive remains physically resident and read-only for the lifetime of this prototype. There is no unmount or module release path.
 
-`initramfs_lookup()` accepts either `/path/to/file` or `path/to/file`, rejects empty, repeated, `.` and `..` path components, and returns a borrowed pointer into the archive for regular files. The caller must keep the mounted archive alive; there is no copy, mutation, file descriptor, open-count or unmount lifecycle.
+### QEMU test boot chain
 
-### Boot-time and end-to-end verification
+The local BIOS test uses a 512-byte first-stage sector and a fixed four-sector second stage loaded at `0x8000`. Stage two reads the kernel and archive from separate disk extents, using EDD transfers bounded by both the 120-sector request cap and the next 64 KiB DMA boundary. It copies the kernel to 1 MiB and the archive to 2 MiB, then builds a Multiboot2 information block at `0x6000` containing a memory-map tag, the `initramfs` module tag and an end tag. The kernel receives the standard Multiboot2 magic and MBI pointer.
 
-Kernel startup mounts the embedded archive, resolves `/etc/motd` and `/bin/init`, checks file metadata and exact motd bytes, and rejects invalid lookup paths. Negative tests mutate a scratch copy to verify rejection of a truncated trailer, bad magic, malformed hexadecimal fields, oversized filename length, traversal entry and duplicate path.
+This harness proves kernel-side module parsing and reservation using a synthetic memory map. It is not GRUB and does not validate firmware-provided memory-map edge cases. The `make iso` target now includes `module2 /boot/initramfs.cpio initramfs`; GRUB ISO boot remains unverified because `grub-mkrescue` is unavailable in the current environment. UEFI and physical hardware remain unverified.
 
-The bytes returned by `/bin/init` are then passed directly to the M7 ELF64 loader. The existing tests still validate truncated and malformed ELF images, W+X and overlapping segments, PT_LOAD permissions, BSS, guarded stack, user argv, capability attenuation, user IPC and process exit. The three QEMU CPU profiles must each print `ALL M8 KERNEL SELF-TESTS PASSED`.
+## 13. M9 user-process ownership and reclamation
 
-### M8 limits
+### Process model
 
-M8 adds a small immutable archive-backed file namespace, not a general VFS. There is no external boot module, writable storage, mount namespace, file descriptor API, directory enumeration API, file-backed page fault, demand paging or archive integrity signature. The parser has strict static bounds but has not been fuzzed against a comprehensive external CPIO corpus. The kernel remains single-core and unexpected user faults can still panic it.
+The fixed process table contains up to sixteen process objects. Each object has a monotonic identifier, name, state (`READY`, `RUNNING`, `BLOCKED`, `EXITED`), one owned `vm_space_t`, one main-thread pointer and an exit status. `process_adopt_user()` accepts only a ready CPL3 thread whose address space matches the supplied valid VM space and whose per-thread capability table exists. The process is attached to that thread; the scheduler updates its lifecycle state as the thread is scheduled or blocked.
+
+The process layer is intentionally one-main-thread-only. There is no thread group, parent/child relationship, process creation syscall, fork/exec, wait, signals, file descriptors, shared VM, or multi-thread termination accounting. Thread slots remain the scheduler's own fixed registry; reaping a process slot does not recycle a thread registry slot.
+
+### Exit and deferred destruction
+
+The user exit syscall records the status and marks the process `EXITED`, then marks the thread dead and enters the scheduler. It does not free the active kernel stack or page tables. After switching to another thread, the scheduler reclaims the dead thread's guarded kernel stack and capability table. `process_reap_exited()` then verifies that the main thread is not current, is dead, has no stack/frame/capability table remaining, no live thread references the address space, and that the address space is not active. Only then does it destroy the user page-table tree, detach the thread and clear the process slot.
+
+The QEMU test checks ownership at creation, retained `EXITED`/status `0x55` after stack and CSpace cleanup, and final reaping with the address-space root and process slot released. This is a bounded lifecycle demonstrator, not a hardened concurrent process manager.
+
+### M9 limits
+
+The kernel still uses fixed-size static tables, runs on one CPU, and has no per-process user fault recovery. The boot module has no cryptographic authenticity check. Physical tracking and identity mapping are limited to the first 1 GiB. The BIOS test does not replace GRUB/UEFI validation.

@@ -1,3 +1,3 @@
-ukern M8
-Read-only CPIO newc initramfs mounted.
-User applications are loaded by path through the ELF64 loader.
+ukern M9
+External Multiboot2 CPIO newc initramfs module mounted read-only.
+User applications are loaded by path and owned by a process lifecycle.

@@ -82,7 +82,16 @@ u64 timer_spurious_count(void);
 void timer_spurious_ack(void);
 
 /* ---- physical memory: bitmap allocator, first 1 GiB identity window ---- */
+#define BOOT_MODULE_MAX 8U
+#define BOOT_MODULE_CMDLINE_MAX 64U
+typedef struct {
+    u64 start;
+    u64 end;
+    char command_line[BOOT_MODULE_CMDLINE_MAX];
+} boot_module_t;
 void pmm_init(u64 mbi);
+bool boot_module_find(const char *command_line, boot_module_t *out);
+u32 boot_module_count(void);
 u64  pmm_alloc(void);
 void pmm_free(u64 pa);
 u64  pmm_free_pages(void);
@@ -186,6 +195,7 @@ const char *apic_mode_name(void);
 u32 apic_local_id(void);
 
 /* ---- threads / interrupt-frame scheduler (single CPU, timer preemption) ---- */
+typedef struct process process_t;
 typedef struct { u64 label; u64 w[4]; } msg_t;
 typedef enum { T_READY, T_RUNNING, T_BLOCKED, T_DEAD } tstate_t;
 
@@ -203,6 +213,7 @@ typedef struct thread {
     u64 stack_va;               /* guarded virtual kernel stack page */
     vm_space_t *space;           /* NULL for the kernel address space */
     cap_table_t *caps;           /* per-thread capability table; user tasks only */
+    process_t *process;          /* optional user-process owner */
 } thread_t;
 
 void sched_init(void);
@@ -257,6 +268,22 @@ bool cap_revoke(cap_table_t *table, u64 handle);
 bool cap_lookup(cap_table_t *table, u64 handle, cap_type_t type,
                 u32 required_rights, void **object_out);
 u32 cap_live_count(const cap_table_t *table);
+
+/* ---- process ownership and deferred user-process reclamation ---- */
+typedef enum { P_FREE, P_READY, P_RUNNING, P_BLOCKED, P_EXITED } process_state_t;
+bool process_adopt_user(const char *name, vm_space_t *space,
+                        thread_t *main_thread, process_t **out);
+process_state_t process_state(const process_t *process);
+u32 process_id(const process_t *process);
+u64 process_exit_status(const process_t *process);
+u32 process_live_count(void);
+u32 process_created_count(void);
+u32 process_reaped_count(void);
+u32 process_reap_exited(void);
+void process_thread_ready(process_t *process);
+void process_thread_running(process_t *process);
+void process_thread_blocked(process_t *process);
+void process_thread_exited(process_t *process, u64 status);
 
 /* ---- self tests / platform ---- */
 void kernel_selftest(void);

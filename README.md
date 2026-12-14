@@ -2,13 +2,13 @@
 
 **ukern** is an x86-64 microkernel research prototype. It explores physical and virtual memory management, CPU exceptions and interrupts, preemptive scheduling, CR3-based address spaces, CPL3 execution, typed capabilities, synchronous IPC, a bounded ELF64 loader, and a read-only initramfs file namespace. It is not a general-purpose operating system or a security-certified kernel.
 
-> **Current milestone: M8.0.0 — read-only CPIO newc initramfs and path-based ELF loading.** The kernel and user application are cross-built on ARM64 Termux for x86-64. The integrated QEMU matrix covers xAPIC, x2APIC, and legacy PIC/PIT.
+> **Current milestone: M9.0.0 — external Multiboot2 initramfs modules and explicit user-process lifecycle.** The kernel, user application and archive are cross-built on ARM64 Termux for x86-64. The integrated QEMU matrix covers xAPIC, x2APIC and legacy PIC/PIT.
 
 ## Implemented subsystems
 
 | Area | Implemented | Current limits |
 |---|---|---|
-| Boot | Multiboot2, long mode, CR0.WP, NXE | BIOS harness fabricates Multiboot2; GRUB/UEFI boot not verified |
+| Boot | Multiboot2, long mode, CR0.WP, NXE, external type-3 modules | BIOS test loader fabricates Multiboot2; GRUB/UEFI boot not verified |
 | CPU tables | GDT, TSS.RSP0, DF/NMI IST, CPL3 selectors | FPU/SIMD context switching not implemented |
 | Interrupts | CPU exceptions, PIC, APIC timer, external IRQ registry | User faults are not isolated from kernel panic |
 | ACPI/APIC | MADT, xAPIC, x2APIC, IOAPIC, PIC/PIT fallback | PCI/MSI/MSI-X discovery and drivers absent |
@@ -21,17 +21,22 @@
 | Capabilities | Generation handles, endpoint type, SEND/RECV/GRANT, attenuation, lineage revocation | 32 tables × 16 slots; endpoint objects only |
 | User IPC | Capability-checked send/receive and page-wise copyin/copyout | Synchronous rendezvous; no timeout/cancel or cross-core transport |
 | ELF64 loader | Bounded static `ET_EXEC`, `PT_LOAD`, BSS zeroing, RX/R/RW-NX, argv/auxv stack | No `ET_DYN`, PIE, relocation, interpreter, TLS, or dynamic linker |
-| Initramfs | Bounded CPIO `newc` parser, canonical-path lookup, regular files/directories, duplicate rejection | Read-only archive embedded in kernel; no writable VFS or external boot module |
+| Initramfs | Bounded CPIO `newc` parser, canonical-path lookup, external Multiboot2 module, PMM reservation | Read-only archive; no writable VFS, file handles or demand paging |
+| Processes | Fixed process objects, address-space/main-thread ownership, exit-status retention, deferred address-space reaping | Single main thread per process; fixed 16 process slots; no fork/exec or user-fault recovery |
+
+## M9: external boot modules and process lifecycle
+
+M9 removes the CPIO archive from the kernel image. The build creates `.build/user/user.elf`, packages it as `/bin/init` with `/etc/motd`, and passes the resulting archive as a separate Multiboot2 module. The kernel looks up the module by the command line `initramfs`, validates its bounded physical range against the Multiboot2 memory map, rejects overlaps with the kernel/MBI/other modules, and reserves every page that intersects it before PMM allocations begin. The CPIO parser remains read-only and allocation-free.
+
+The process layer introduces a fixed process-object table with identity, lifecycle state, a main-thread reference, one owned address space and an exit status. Scheduler transitions update process state as its main thread becomes ready, running, blocked or exited. Exited processes are not destroyed from the user-exit syscall path: the scheduler first switches away and reclaims the dead thread's kernel stack and capability table; a later reaper verifies that no live thread references the address space, destroys its private page-table tree, detaches the thread and frees the process slot.
+
+The current process model intentionally supports a single main user thread per process. It is an explicit ownership/reclamation foundation, not yet a multi-threaded POSIX process model.
 
 ## M8: read-only initramfs and path-based program loading
 
-The user ELF is no longer embedded as a standalone ELF blob. The build first produces `.build/user/user.elf`, packages it as `/bin/init` in a CPIO `newc` archive, and adds `/etc/motd`. The archive is embedded in the kernel's read-only `.rodata` section and mounted by `initramfs_mount()` during kernel startup.
+M8 replaced standalone user-ELF blob embedding with a deterministic CPIO `newc` archive containing `/bin/init` and `/etc/motd`. M9 retains the M8 parser but moves the archive to a separate boot module. The parser accepts `070701` only, uses no heap allocation, and bounds the archive to 4 MiB, the namespace to 64 entries, and paths to 255 bytes. It validates all hexadecimal header fields, filename termination, alignment, data bounds, supported regular-file/directory types, canonical relative paths, duplicate names, and the final `TRAILER!!!` record.
 
-The kernel parser accepts the `070701` newc format and uses no heap allocation. It bounds the archive to 4 MiB, the namespace to 64 entries, and paths to 255 bytes. It validates header fields, hexadecimal values, NUL-terminated names, alignment and data bounds, supported regular-file/directory types, canonical relative paths, duplicate names, and the final `TRAILER!!!` record. Lookup accepts a canonical absolute or relative path and returns a read-only view of a regular file's bytes and mode.
-
-The startup test looks up `/etc/motd` and `/bin/init`, rejects traversal and malformed paths, and feeds the bytes returned for `/bin/init` into the existing static ELF64 loader. The resulting user program still enters Ring 3, validates initialized data and BSS, exercises capability-checked IPC, and exits with status `0x55`.
-
-The CPIO parser intentionally rejects `070702` CRC archives, symlinks, devices, sockets, and unsupported entry types. The archive itself is currently linked into the kernel image with `.incbin`; it is not yet a separate Multiboot2 module supplied by GRUB, and it is not writable. This milestone is a bounded read-only file namespace, not a general VFS.
+Lookup accepts canonical absolute or relative paths and returns read-only borrowed views of regular-file bytes. Symlinks, device nodes, sockets, FIFOs, hard-link semantics, `070702` CRC archives, archive mutation, directory enumeration and file descriptors remain unsupported.
 
 ## M7: ELF64 loading and process entry
 
@@ -77,16 +82,16 @@ make test
 - x2APIC: `qemu64,+nx,+apic,+x2apic`
 - legacy: `qemu64,+nx,-apic`
 
-Each profile must print `ALL M8 KERNEL SELF-TESTS PASSED` and exit through the QEMU debug-exit device. M8 adds kernel-side validation for truncated archives, malformed fields and magic, oversized name lengths, path traversal, duplicate paths, path lookup and ELF loading from `/bin/init`. It retains the M3–M7 VM, scheduler, APIC, capability, IPC and ELF loader regression tests.
+Each profile must print `ALL M9 KERNEL SELF-TESTS PASSED` and exit through the QEMU debug-exit device. M9 verifies external module discovery, usable-memory and overlap checks, PMM module-page reservation across 256 allocations, process ownership/state/exit-status tracking, deferred address-space destruction and process-slot release. It retains the CPIO/ELF parser negatives and the M3–M8 VM, scheduler, APIC, capability and IPC regression tests.
 
-The test-only BIOS harness fabricates a Multiboot2 handoff and jumps to the kernel's normal entry point. The latest M8 test kernel binary is approximately 84 KiB and is read in chunks of at most 120 sectors into the 512 KiB staging window. This does not verify GRUB, UEFI, or a real firmware memory map.
+The test-only BIOS harness uses a 512-byte boot sector plus a four-sector second stage. It fabricates a Multiboot2 memory-map and module handoff, placing the kernel at 1 MiB and the archive at 2 MiB. This exercises the kernel's module interface but does not verify a real GRUB loader, UEFI, firmware memory-map variants or physical hardware. The `make iso` target writes a GRUB `module2` configuration; it could not be exercised here because `grub-mkrescue` is not installed.
 
 ## Known limitations — not claimed as complete
 
-M8 proves that a bounded read-only CPIO archive can be validated, queried by path, and used as the source for a static ELF64 user application. It is still not a general-purpose or production-safe process environment.
+M9 verifies a bounded external boot-module handoff and a single-thread user-process lifetime, while preserving M8's read-only archive and ELF loading path. It is still not a general-purpose or production-safe process environment.
 
 1. No `ET_DYN`, PIE, relocations, dynamic linker, shared libraries, interpreter, TLS, or demand paging.
-2. Initramfs is linked into the kernel as read-only data. There is no external Multiboot2 initrd module, writable filesystem, VFS, file descriptors, or file-backed demand paging.
+2. Initramfs is an external read-only Multiboot2 module; no writable filesystem, general VFS, file descriptors, or file-backed demand paging exist. Module contents are not cryptographically authenticated.
 3. The parser supports `070701` regular files and directories only; no CRC variant, symlinks, device nodes, or archive mutation.
 4. User exceptions and page faults still panic the kernel; there is no per-process fault recovery.
 5. Capability objects are endpoint-only; memory/IRQ capabilities and capability transfer through IPC are not implemented.
@@ -94,7 +99,8 @@ M8 proves that a bounded read-only CPIO archive can be validated, queried by pat
 7. The scheduler is single-core; no SMP locks, AP bring-up, per-CPU run queues, or TLB shootdown.
 8. PMM and physical translation cover the first 1 GiB; the kernel retains the broad identity map.
 9. No PCI enumeration, MSI/MSI-X, real device drivers, or network stack.
-10. GRUB/UEFI boot and real-hardware execution have not been validated.
+10. The BIOS QEMU harness has been validated; GRUB ISO boot, UEFI and real-hardware execution have not been validated.
+11. The process table is fixed at 16 objects and currently owns exactly one main user thread per process; no child process, multi-thread process, fork/exec, reparenting, or robust concurrent exit protocol exists.
 
 The kernel remains a bring-up and architecture research project. Do not treat it as suitable for untrusted workloads or production use; test only in an isolated virtual machine.
 

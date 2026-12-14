@@ -28,7 +28,7 @@ OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) \
 TEST_OBJS := $(filter-out $(BUILD)/kernel/main.o $(BUILD)/kernel/lib.o,$(OBJS))
 
 .PHONY: all clean run iso check test help user initramfs
-all: kernel.elf
+all: kernel.elf $(INITRAMFS)
 
 user: $(BUILD)/user/user.elf
 
@@ -65,35 +65,41 @@ $(INITRAMFS): $(BUILD)/user/user.elf tools/mkinitramfs.py tools/check_initramfs.
 	python3 tools/mkinitramfs.py $@ bin/init=$(BUILD)/user/user.elf etc/motd=rootfs/etc/motd
 	python3 tools/check_initramfs.py $@
 
-$(BUILD)/arch/x86_64/initramfs_blob.o: arch/x86_64/initramfs_blob.S $(INITRAMFS)
-	@mkdir -p $(@D)
-	$(CC) $(ASFLAGS) -c $< -o $@
-
-check: kernel.elf
+check: kernel.elf $(INITRAMFS)
 	python3 tools/check_multiboot.py kernel.elf
 	python3 tools/check_initramfs.py $(INITRAMFS)
 	@llvm-readelf -l kernel.elf
 
-# The run/test path uses a tiny BIOS sector only as a local QEMU harness.
-# It fabricates the Multiboot2 hand-off block; production boot remains GRUB/Multiboot2.
+# The run/test path uses a tiny BIOS first stage plus a second-stage loader
+# only as a local QEMU harness. It fabricates the Multiboot2 hand-off block.
 $(BUILD)/run/kernel.bin: kernel.elf
 	@mkdir -p $(@D)
 	$(OBJCOPY) -O binary $< $@
 
-$(BUILD)/run/boot.o: tools/qemu_boot/boot.S $(BUILD)/run/kernel.bin kernel.elf
+$(BUILD)/run/boot.o: tools/qemu_boot/boot.S
+	@mkdir -p $(@D)
+	$(CC) --target=i386-unknown-elf -m16 -c $< -o $@
+
+$(BUILD)/run/stage2.o: tools/qemu_boot/stage2.S $(BUILD)/run/kernel.bin $(INITRAMFS) kernel.elf
 	@bytes=$$(wc -c < $(BUILD)/run/kernel.bin); \
 	sectors=$$((($$bytes + 511) / 512)); \
+	module_bytes=$$(wc -c < $(INITRAMFS)); \
+	module_sectors=$$((($$module_bytes + 511) / 512)); \
 	entry=$$($(NM) kernel.elf | awk '$$3 == "_start" { print "0x" $$1 }'); \
 	test -n "$$entry" || { echo "cannot resolve _start"; exit 1; }; \
-	$(CC) --target=i386-unknown-elf -m16 -DKERNEL_BYTES=$$bytes \
+	$(CC) --target=i386-unknown-elf -m16 -DSTAGE2_SECTORS=4 -DKERNEL_BYTES=$$bytes \
 		-DKERNEL_SECTORS=$$sectors -DKERNEL_ENTRY=$$entry \
-		-c tools/qemu_boot/boot.S -o $@
+		-DINITRAMFS_BYTES=$$module_bytes -DINITRAMFS_SECTORS=$$module_sectors \
+		-c tools/qemu_boot/stage2.S -o $@
 
 $(BUILD)/run/boot.bin: $(BUILD)/run/boot.o
 	$(LD) -m elf_i386 --image-base=0x7000 -Ttext 0x7c00 --oformat binary -e boot_start -o $@ $<
 
-$(BUILD)/run/disk.img: $(BUILD)/run/boot.bin $(BUILD)/run/kernel.bin tools/build_test_disk.py
-	python3 tools/build_test_disk.py $(BUILD)/run/boot.bin $(BUILD)/run/kernel.bin $@
+$(BUILD)/run/stage2.bin: $(BUILD)/run/stage2.o
+	$(LD) -m elf_i386 --image-base=0x7000 -Ttext 0x8000 --oformat binary -e boot_start -o $@ $<
+
+$(BUILD)/run/disk.img: $(BUILD)/run/boot.bin $(BUILD)/run/stage2.bin $(BUILD)/run/kernel.bin $(INITRAMFS) tools/build_test_disk.py
+	python3 tools/build_test_disk.py $(BUILD)/run/boot.bin $(BUILD)/run/stage2.bin $(BUILD)/run/kernel.bin $(INITRAMFS) $@
 
 $(BUILD)/test/main.o: kernel/main.c include/ukern.h include/initramfs.h
 	@mkdir -p $(@D)
@@ -110,20 +116,30 @@ $(BUILD)/test/kernel.bin: $(BUILD)/test/kernel.elf
 	python3 tools/check_multiboot.py $<
 	$(OBJCOPY) -O binary $< $@
 
-$(BUILD)/test/boot.o: tools/qemu_boot/boot.S $(BUILD)/test/kernel.bin $(BUILD)/test/kernel.elf
+$(BUILD)/test/boot.o: tools/qemu_boot/boot.S
+	@mkdir -p $(@D)
+	$(CC) --target=i386-unknown-elf -m16 -c $< -o $@
+
+$(BUILD)/test/stage2.o: tools/qemu_boot/stage2.S $(BUILD)/test/kernel.bin $(BUILD)/test/kernel.elf $(INITRAMFS)
 	@bytes=$$(wc -c < $(BUILD)/test/kernel.bin); \
 	sectors=$$((($$bytes + 511) / 512)); \
+	module_bytes=$$(wc -c < $(INITRAMFS)); \
+	module_sectors=$$((($$module_bytes + 511) / 512)); \
 	entry=$$($(NM) $(BUILD)/test/kernel.elf | awk '$$3 == "_start" { print "0x" $$1 }'); \
 	test -n "$$entry" || { echo "cannot resolve _start"; exit 1; }; \
-	$(CC) --target=i386-unknown-elf -m16 -DKERNEL_BYTES=$$bytes \
+	$(CC) --target=i386-unknown-elf -m16 -DSTAGE2_SECTORS=4 -DKERNEL_BYTES=$$bytes \
 		-DKERNEL_SECTORS=$$sectors -DKERNEL_ENTRY=$$entry \
-		-c tools/qemu_boot/boot.S -o $@
+		-DINITRAMFS_BYTES=$$module_bytes -DINITRAMFS_SECTORS=$$module_sectors \
+		-c tools/qemu_boot/stage2.S -o $@
 
 $(BUILD)/test/boot.bin: $(BUILD)/test/boot.o
 	$(LD) -m elf_i386 --image-base=0x7000 -Ttext 0x7c00 --oformat binary -e boot_start -o $@ $<
 
-$(BUILD)/test/disk.img: $(BUILD)/test/boot.bin $(BUILD)/test/kernel.bin tools/build_test_disk.py
-	python3 tools/build_test_disk.py $(BUILD)/test/boot.bin $(BUILD)/test/kernel.bin $@
+$(BUILD)/test/stage2.bin: $(BUILD)/test/stage2.o
+	$(LD) -m elf_i386 --image-base=0x7000 -Ttext 0x8000 --oformat binary -e boot_start -o $@ $<
+
+$(BUILD)/test/disk.img: $(BUILD)/test/boot.bin $(BUILD)/test/stage2.bin $(BUILD)/test/kernel.bin $(INITRAMFS) tools/build_test_disk.py
+	python3 tools/build_test_disk.py $(BUILD)/test/boot.bin $(BUILD)/test/stage2.bin $(BUILD)/test/kernel.bin $(INITRAMFS) $@
 
 run: $(BUILD)/run/disk.img
 	qemu-system-x86_64 -machine pc -cpu qemu64,+nx -m 256M \
@@ -146,25 +162,26 @@ test: check $(BUILD)/test/disk.img
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04 >"$$log" 2>&1; rc=$$?; set -e; \
 		cat "$$log"; \
 		if [ "$$rc" -ne 33 ]; then echo "$$mode QEMU failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
-		grep -q "ALL M8 KERNEL SELF-TESTS PASSED" "$$log"; \
+		grep -q "ALL M9 KERNEL SELF-TESTS PASSED" "$$log"; \
 		grep -q "$$expected" "$$log"; \
 		if [ "$$mode" = legacy ]; then grep -q "PASS: legacy PIC/PIT fallback path selected" "$$log"; fi; \
 	done
 
-iso: kernel.elf
+iso: kernel.elf $(INITRAMFS)
 	@command -v grub-mkrescue >/dev/null || { echo "grub-mkrescue is required for ISO output"; exit 1; }
 	mkdir -p iso/boot/grub
 	cp kernel.elf iso/boot/kernel.elf
-	printf 'set timeout=0\nset default=0\nmenuentry "ukern" { multiboot2 /boot/kernel.elf; boot }\n' > iso/boot/grub/grub.cfg
+	cp $(INITRAMFS) iso/boot/initramfs.cpio
+	printf 'set timeout=0\nset default=0\nmenuentry "ukern" { multiboot2 /boot/kernel.elf; module2 /boot/initramfs.cpio initramfs; boot }\n' > iso/boot/grub/grub.cfg
 	grub-mkrescue -o ukern.iso iso
 
 clean:
-	rm -rf $(BUILD) kernel.elf ukern.iso iso/boot/kernel.elf qemu.log
+	rm -rf $(BUILD) kernel.elf ukern.iso iso/boot/kernel.elf iso/boot/initramfs.cpio qemu.log
 
 help:
 	@echo "make         - cross-build x86_64 kernel.elf"
 	@echo "make user    - build the freestanding x86-64 user ELF"
-	@echo "make initramfs - build and validate the read-only CPIO newc root archive"
+	@echo "make initramfs - build and validate the external CPIO newc boot module"
 	@echo "make check   - validate Multiboot2 header and ELF"
 	@echo "make test    - boot QEMU xAPIC + x2APIC + legacy PIC/PIT and run self-tests"
 	@echo "make run     - run kernel in QEMU (serial on stdio)"
