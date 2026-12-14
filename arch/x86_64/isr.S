@@ -1,17 +1,22 @@
 .section .text
 .code64
+
 .macro ISR_NOERR n
+.global isr\n
 isr\n:
     pushq $0
     pushq $\n
     jmp isr_common
 .endm
+
 .macro ISR_ERR n
+.global isr\n
 isr\n:
     pushq $\n
     jmp isr_common
 .endm
 
+/* Architectural CPU exceptions. */
 ISR_NOERR 0
 ISR_NOERR 1
 ISR_NOERR 2
@@ -41,10 +46,34 @@ ISR_NOERR 25
 ISR_NOERR 26
 ISR_NOERR 27
 ISR_NOERR 28
-ISR_NOERR 29
+ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 
+/* Remapped 8259 PIC IRQs: 0x20..0x2f. */
+ISR_NOERR 32
+ISR_NOERR 33
+ISR_NOERR 34
+ISR_NOERR 35
+ISR_NOERR 36
+ISR_NOERR 37
+ISR_NOERR 38
+ISR_NOERR 39
+ISR_NOERR 40
+ISR_NOERR 41
+ISR_NOERR 42
+ISR_NOERR 43
+ISR_NOERR 44
+ISR_NOERR 45
+ISR_NOERR 46
+ISR_NOERR 47
+
+/* Kernel-only software reschedule interrupt. */
+ISR_NOERR 48
+
+/* A timer interrupt or software yield may resume a different thread frame.
+   In long mode the frame also carries the RSP/SS pair consumed by IRETQ.
+   trap_dispatch returns the frame whose complete register state is restored. */
 isr_common:
     pushq %rax
     pushq %rcx
@@ -61,9 +90,15 @@ isr_common:
     pushq %r13
     pushq %r14
     pushq %r15
-    mov  %rsp, %rdi
+
+    movq %rsp, %rdi
+    andq $-16, %rsp
     cld
-    call isr_dispatch
+    call trap_dispatch
+    testq %rax, %rax
+    jz .Lbad_frame
+    movq %rax, %rsp
+
     popq %r15
     popq %r14
     popq %r13
@@ -79,14 +114,19 @@ isr_common:
     popq %rdx
     popq %rcx
     popq %rax
-    addq $16, %rsp
+    addq $16, %rsp               /* vector + error code */
     iretq
 
+.Lbad_frame:
+    cli
+1:  hlt
+    jmp 1b
+
 .section .rodata
-.align 8
+.balign 8
 .global isr_table
 isr_table:
-.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48
     .quad isr\n
 .endr
 

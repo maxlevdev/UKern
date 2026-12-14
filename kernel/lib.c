@@ -1,48 +1,143 @@
 #include "ukern.h"
 
-void *memset(void *d, int c, u64 n) { u8 *p = d; while (n--) *p++ = (u8)c; return d; }
-void *memcpy(void *d, const void *s, u64 n) { u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
-void *memmove(void *d, const void *s, u64 n) {
-    u8 *a = d; const u8 *b = s;
-    if (a < b) while (n--) *a++ = *b++;
-    else { a += n; b += n; while (n--) *--a = *--b; }
+void *memset(void *d, int c, usize n) {
+    u8 *p = (u8 *)d;
+    while (n--) *p++ = (u8)c;
     return d;
 }
 
-static void put_num(u64 v, u32 base, int neg) {
-    char b[24]; int i = 0;
-    if (!v) b[i++] = '0';
-    while (v) { b[i++] = "0123456789abcdef"[v % base]; v /= base; }
-    if (neg) serial_putc('-');
-    while (i) serial_putc(b[--i]);
+void *memcpy(void *d, const void *s, usize n) {
+    u8 *a = (u8 *)d;
+    const u8 *b = (const u8 *)s;
+    while (n--) *a++ = *b++;
+    return d;
 }
 
-static void vkprintf(const char *f, __builtin_va_list ap) {
-    for (; *f; f++) {
-        if (*f != '%') { serial_putc(*f); continue; }
-        f++;
-        int l = 0;
-        if (*f == 'l') { l = 1; f++; }
-        switch (*f) {
-        case 's': { const char *s = __builtin_va_arg(ap, const char *); if (!s) s = "(null)"; while (*s) serial_putc(*s++); break; }
-        case 'c': serial_putc((char)__builtin_va_arg(ap, int)); break;
-        case 'd': { i64 v = l ? __builtin_va_arg(ap, i64) : __builtin_va_arg(ap, int);
-                    if (v < 0) put_num((u64)-v, 10, 1); else put_num((u64)v, 10, 0); break; }
-        case 'u': put_num(l ? __builtin_va_arg(ap, u64) : __builtin_va_arg(ap, u32), 10, 0); break;
-        case 'x': put_num(l ? __builtin_va_arg(ap, u64) : __builtin_va_arg(ap, u32), 16, 0); break;
-        case 'p': serial_putc('0'); serial_putc('x'); put_num(__builtin_va_arg(ap, u64), 16, 0); break;
-        case '%': serial_putc('%'); break;
-        default:  serial_putc('%'); serial_putc(*f); break;
+void *memmove(void *d, const void *s, usize n) {
+    u8 *a = (u8 *)d;
+    const u8 *b = (const u8 *)s;
+    if ((u64)a <= (u64)b) {
+        while (n--) *a++ = *b++;
+    } else {
+        a += n;
+        b += n;
+        while (n--) *--a = *--b;
+    }
+    return d;
+}
+
+int memcmp(const void *a, const void *b, usize n) {
+    const u8 *x = (const u8 *)a;
+    const u8 *y = (const u8 *)b;
+    for (usize i = 0; i < n; ++i) {
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+static void put_num(u64 value, u32 base, bool negative) {
+    static const char digits[] = "0123456789abcdef";
+    char buf[32];
+    u32 n = 0;
+
+    if (value == 0) buf[n++] = '0';
+    while (value && n < sizeof(buf)) {
+        buf[n++] = digits[value % base];
+        value /= base;
+    }
+    if (negative) serial_putc('-');
+    while (n) serial_putc(buf[--n]);
+}
+
+static void vkprintf(const char *fmt, __builtin_va_list ap) {
+    if (!fmt) return;
+
+    while (*fmt) {
+        if (*fmt != '%') {
+            serial_putc(*fmt++);
+            continue;
+        }
+
+        ++fmt;
+        if (!*fmt) {
+            serial_putc('%');
+            break;
+        }
+
+        bool is_long = false;
+        if (*fmt == 'l') {
+            is_long = true;
+            ++fmt;
+        }
+
+        switch (*fmt++) {
+        case 's': {
+            const char *s = __builtin_va_arg(ap, const char *);
+            if (!s) s = "(null)";
+            while (*s) serial_putc(*s++);
+            break;
+        }
+        case 'c':
+            serial_putc((char)__builtin_va_arg(ap, int));
+            break;
+        case 'd': {
+            i64 v = is_long ? __builtin_va_arg(ap, i64)
+                            : (i64)__builtin_va_arg(ap, int);
+            bool neg = v < 0;
+            u64 mag = neg ? (u64)(-(v + 1)) + 1 : (u64)v;
+            put_num(mag, 10, neg);
+            break;
+        }
+        case 'u':
+            put_num(is_long ? __builtin_va_arg(ap, u64)
+                            : (u64)__builtin_va_arg(ap, u32), 10, false);
+            break;
+        case 'x':
+            put_num(is_long ? __builtin_va_arg(ap, u64)
+                            : (u64)__builtin_va_arg(ap, u32), 16, false);
+            break;
+        case 'p':
+            serial_putc('0');
+            serial_putc('x');
+            put_num((u64)__builtin_va_arg(ap, void *), 16, false);
+            break;
+        case '%':
+            serial_putc('%');
+            break;
+        default:
+            serial_putc('%');
+            serial_putc(fmt[-1]);
+            break;
         }
     }
 }
+
 void kprintf(const char *fmt, ...) {
-    __builtin_va_list ap; __builtin_va_start(ap, fmt); vkprintf(fmt, ap); __builtin_va_end(ap);
-}
-NORETURN void panic(const char *fmt, ...) {
+    /* UART output must be atomic with respect to timer-driven thread switches. */
+    u64 flags = irq_save();
     __builtin_va_list ap;
-    kprintf("\n*** KERNEL PANIC: ");
-    __builtin_va_start(ap, fmt); vkprintf(fmt, ap); __builtin_va_end(ap);
-    kprintf("\n");
+    __builtin_va_start(ap, fmt);
+    vkprintf(fmt, ap);
+    __builtin_va_end(ap);
+    irq_restore(flags);
+}
+
+NORETURN void panic(const char *fmt, ...) {
+    __asm__ volatile("cli" ::: "memory");
+    kprintf("\n\n*** UKERN PANIC: ");
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    vkprintf(fmt, ap);
+    __builtin_va_end(ap);
+    kprintf(" ***\n");
+    halt_forever();
+}
+
+NORETURN void qemu_exit(u32 code) {
+#ifdef UKERN_QEMU_TEST
+    outl(0x00f4, code == 0 ? 0x10 : 0x11);
+#else
+    (void)code;
+#endif
     halt_forever();
 }

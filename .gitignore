@@ -1,5 +1,10 @@
+.build/
 *.o
 kernel.elf
 *.iso
 qemu.log
 iso/boot/kernel.elf
+
+# Python artifacts
+__pycache__/
+*.py[cod]

@@ -1,32 +1,123 @@
-CC      := gcc
-LD      := ld
-CFLAGS  := -std=gnu11 -O2 -g -Wall -Wextra -Iinclude -ffreestanding -fno-pic -fno-pie \
-           -mno-red-zone -mno-sse -mno-mmx -mgeneral-regs-only -fno-stack-protector \
-           -fno-asynchronous-unwind-tables -mcmodel=small
-ASFLAGS := -g
-LDFLAGS := -nostdlib -static -no-pie -z max-page-size=0x1000 -z noexecstack -T linker.ld
+# Cross-build an x86-64 freestanding ELF from Termux/Android (host may be AArch64).
+TARGET  := x86_64-unknown-elf
+CC      := clang
+LD      := ld.lld
+OBJCOPY := llvm-objcopy
+NM      := llvm-nm
+BUILD   := .build
 
-OBJS := arch/x86_64/boot.o arch/x86_64/isr.o arch/x86_64/switch.o \
-        kernel/main.o kernel/serial.o kernel/lib.o kernel/idt.o \
-        kernel/pmm.o kernel/sched.o kernel/ipc.o
+CFLAGS  := --target=$(TARGET) -std=gnu11 -O2 -g -Wall -Wextra -Werror \
+           -Iinclude -ffreestanding -fno-builtin -fno-pic -fno-pie \
+           -mno-red-zone -mno-sse -mno-mmx -mgeneral-regs-only \
+           -fno-stack-protector -fno-asynchronous-unwind-tables \
+           -fno-unwind-tables -mcmodel=small
+ASFLAGS := --target=$(TARGET) -g
+LDFLAGS := -T linker.ld -nostdlib -static --build-id=none \
+           -z max-page-size=0x1000 -z noexecstack
 
+C_SRCS := $(wildcard kernel/*.c)
+S_SRCS := $(wildcard arch/x86_64/*.S)
+OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) \
+          $(patsubst %.S,$(BUILD)/%.o,$(S_SRCS))
+TEST_OBJS := $(filter-out $(BUILD)/kernel/main.o $(BUILD)/kernel/lib.o,$(OBJS))
+
+.PHONY: all clean run iso check test help
 all: kernel.elf
 
 kernel.elf: $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
+	@llvm-readelf -h $@ | grep -E 'Class:|Machine:|Entry point'
 
-%.o: %.c include/ukern.h
+$(BUILD)/%.o: %.c include/ukern.h
+	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
-%.o: %.S
+
+$(BUILD)/%.o: %.S
+	@mkdir -p $(@D)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
+check: kernel.elf
+	python3 tools/check_multiboot.py kernel.elf
+	@llvm-readelf -l kernel.elf
+
+# The run/test path uses a tiny BIOS sector only as a local QEMU harness.
+# It fabricates the Multiboot2 hand-off block; production boot remains GRUB/Multiboot2.
+$(BUILD)/run/kernel.bin: kernel.elf
+	@mkdir -p $(@D)
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD)/run/boot.o: tools/qemu_boot/boot.S $(BUILD)/run/kernel.bin kernel.elf
+	@bytes=$$(wc -c < $(BUILD)/run/kernel.bin); \
+	sectors=$$((($$bytes + 511) / 512)); \
+	entry=$$($(NM) kernel.elf | awk '$$3 == "_start" { print "0x" $$1 }'); \
+	test -n "$$entry" || { echo "cannot resolve _start"; exit 1; }; \
+	$(CC) --target=i386-unknown-elf -m16 -DKERNEL_BYTES=$$bytes \
+		-DKERNEL_SECTORS=$$sectors -DKERNEL_ENTRY=$$entry \
+		-c tools/qemu_boot/boot.S -o $@
+
+$(BUILD)/run/boot.bin: $(BUILD)/run/boot.o
+	$(LD) -m elf_i386 --image-base=0x7000 -Ttext 0x7c00 --oformat binary -e boot_start -o $@ $<
+
+$(BUILD)/run/disk.img: $(BUILD)/run/boot.bin $(BUILD)/run/kernel.bin tools/build_test_disk.py
+	python3 tools/build_test_disk.py $(BUILD)/run/boot.bin $(BUILD)/run/kernel.bin $@
+
+$(BUILD)/test/main.o: kernel/main.c include/ukern.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -DUKERN_QEMU_TEST -c $< -o $@
+
+$(BUILD)/test/lib.o: kernel/lib.c include/ukern.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -DUKERN_QEMU_TEST -c $< -o $@
+
+$(BUILD)/test/kernel.elf: $(TEST_OBJS) $(BUILD)/test/main.o $(BUILD)/test/lib.o linker.ld
+	$(LD) $(LDFLAGS) -o $@ $(TEST_OBJS) $(BUILD)/test/lib.o $(BUILD)/test/main.o
+
+$(BUILD)/test/kernel.bin: $(BUILD)/test/kernel.elf
+	python3 tools/check_multiboot.py $<
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD)/test/boot.o: tools/qemu_boot/boot.S $(BUILD)/test/kernel.bin $(BUILD)/test/kernel.elf
+	@bytes=$$(wc -c < $(BUILD)/test/kernel.bin); \
+	sectors=$$((($$bytes + 511) / 512)); \
+	entry=$$($(NM) $(BUILD)/test/kernel.elf | awk '$$3 == "_start" { print "0x" $$1 }'); \
+	test -n "$$entry" || { echo "cannot resolve _start"; exit 1; }; \
+	$(CC) --target=i386-unknown-elf -m16 -DKERNEL_BYTES=$$bytes \
+		-DKERNEL_SECTORS=$$sectors -DKERNEL_ENTRY=$$entry \
+		-c tools/qemu_boot/boot.S -o $@
+
+$(BUILD)/test/boot.bin: $(BUILD)/test/boot.o
+	$(LD) -m elf_i386 --image-base=0x7000 -Ttext 0x7c00 --oformat binary -e boot_start -o $@ $<
+
+$(BUILD)/test/disk.img: $(BUILD)/test/boot.bin $(BUILD)/test/kernel.bin tools/build_test_disk.py
+	python3 tools/build_test_disk.py $(BUILD)/test/boot.bin $(BUILD)/test/kernel.bin $@
+
+run: $(BUILD)/run/disk.img
+	qemu-system-x86_64 -machine pc -cpu qemu64,+nx -m 256M \
+		-drive file=$(BUILD)/run/disk.img,format=raw,if=ide -boot order=c \
+		-serial stdio -display none -monitor none -no-reboot
+
+test: check $(BUILD)/test/disk.img
+	@set +e; timeout 20s qemu-system-x86_64 -machine pc -cpu qemu64,+nx -m 256M \
+		-drive file=$(BUILD)/test/disk.img,format=raw,if=ide -boot order=c \
+		-serial stdio -display none -monitor none -no-reboot \
+		-device isa-debug-exit,iobase=0xf4,iosize=0x04 >$(BUILD)/test/serial.log 2>&1; rc=$$?; \
+	cat $(BUILD)/test/serial.log; \
+	if [ $$rc -ne 33 ]; then echo "QEMU test failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
+	grep -q "ALL M2 KERNEL SELF-TESTS PASSED" $(BUILD)/test/serial.log
+
 iso: kernel.elf
+	@command -v grub-mkrescue >/dev/null || { echo "grub-mkrescue is required for ISO output"; exit 1; }
+	mkdir -p iso/boot/grub
 	cp kernel.elf iso/boot/kernel.elf
+	printf 'set timeout=0\nset default=0\nmenuentry "ukern" { multiboot2 /boot/kernel.elf; boot }\n' > iso/boot/grub/grub.cfg
 	grub-mkrescue -o ukern.iso iso
 
-run: iso
-	qemu-system-x86_64 -cdrom ukern.iso -serial stdio -display none -m 256M -no-reboot -d int,cpu_reset -D qemu.log
-
 clean:
-	rm -f $(OBJS) kernel.elf ukern.iso iso/boot/kernel.elf qemu.log
-.PHONY: all iso run clean
+	rm -rf $(BUILD) kernel.elf ukern.iso iso/boot/kernel.elf qemu.log
+
+help:
+	@echo "make         - cross-build x86_64 kernel.elf"
+	@echo "make check   - validate Multiboot2 header and ELF"
+	@echo "make test    - boot in QEMU BIOS harness and run kernel self-tests"
+	@echo "make run     - run kernel in QEMU (serial on stdio)"
+	@echo "make iso     - create a GRUB bootable ISO (requires grub-mkrescue)"
