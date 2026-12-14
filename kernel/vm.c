@@ -172,6 +172,23 @@ bool vm_map(u64 va, u64 pa, u64 flags) {
     return true;
 }
 
+bool vm_map_mmio(u64 va, u64 pa) {
+    if (!vm_ready || !canonical(va) ||
+        (va & (PAGE_SIZE - 1)) || (pa & (PAGE_SIZE - 1)) ||
+        (pa & ~PTE_ADDR))
+        return false;
+
+    u64 *pte = NULL;
+    if (!get_leaf(va, true, false, &pte) || (*pte & PTE_P))
+        return false;
+
+    /* Device registers must not be cached or combined with normal RAM accesses. */
+    *pte = (pa & PTE_ADDR) | PTE_P | PTE_W | PTE_PCD | PTE_PWT | PTE_NX;
+    __asm__ volatile("mfence" ::: "memory");
+    invlpg(va);
+    return true;
+}
+
 bool vm_unmap(u64 va, u64 *pa_out) {
     if (!vm_ready || !canonical(va) || (va & (PAGE_SIZE - 1)))
         return false;

@@ -8,6 +8,13 @@ static volatile u32 demo_done;
 static volatile u32 stop_workers;
 static volatile u32 workers_done;
 static volatile u64 worker_counts[2];
+static volatile u64 external_irq_probe;
+
+static void test_external_irq_handler(u8 vector, void *context) {
+    if (vector != 0x50 || context != (void *)0x1234)
+        panic("external IRQ handler received invalid arguments");
+    ++external_irq_probe;
+}
 
 static void server(void *arg) {
     (void)arg;
@@ -50,7 +57,7 @@ static void cpu_bound_worker(void *arg) {
 
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M2\n");
+    kprintf("\nukern x86_64 microkernel / milestone M3\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
@@ -71,6 +78,30 @@ void kmain(u64 mbi) {
     thread_create("cpu-bound-B", cpu_bound_worker, (void *)1);
 
     timer_init(100);
+    if (timer_uses_apic()) {
+        if (ioapic_count() && !ioapic_selftest())
+            panic("M3 IOAPIC masked-route self-test failed");
+        kprintf("[test] PASS: %s timer, local APIC id=%u, IOAPICs=%u\n",
+                timer_source_name(), apic_local_id(), ioapic_count());
+    } else {
+        kprintf("[test] PASS: legacy PIC/PIT fallback path selected\n");
+    }
+
+    if (!irq_register_handler(0x50, test_external_irq_handler,
+                              (void *)0x1234))
+        panic("cannot register test external IRQ handler");
+    __asm__ volatile("int $0x50" ::: "memory");
+    if (external_irq_probe != 1 || irq_delivery_count(0x50) != 1 ||
+        irq_unhandled_count() != 0)
+        panic("external IRQ handler dispatch self-test failed");
+    kprintf("[test] PASS: external vector dispatch and handler registration\n");
+
+    /* Exercise IDT[255]; an APIC spurious vector is returned without EOI. */
+    u64 spurious_before = timer_spurious_count();
+    __asm__ volatile("int $255" ::: "memory");
+    if (timer_spurious_count() != spurious_before + 1)
+        panic("APIC spurious-vector dispatch self-test failed");
+    kprintf("[test] PASS: spurious vector 255 dispatches without EOI\n");
     timer_start();
 
     /* Main thread and both CPU-bound workers execute concurrently. Since workers
@@ -87,7 +118,7 @@ void kmain(u64 mbi) {
         panic("TSS RSP0 did not follow scheduler-selected kernel stack");
     kprintf("[test] PASS: TSS RSP0 tracks the running thread stack\n");
 
-    kprintf("[test] PIT ticks=%lu Hz=%u\n", timer_ticks(), timer_frequency());
+    kprintf("[test] %s ticks=%lu Hz=%u\n", timer_source_name(), timer_ticks(), timer_frequency());
     kprintf("[test] preemptions=%lu context-switches=%lu\n",
             sched_preempt_count(), sched_switch_count());
     kprintf("[test] CPU-bound progress: A=%lu B=%lu\n",
@@ -100,8 +131,8 @@ void kmain(u64 mbi) {
         worker_counts[0] == 0 || worker_counts[1] == 0 ||
         workers_done != 2 ||
         ep_request.receives != 4 || ep_reply.receives != 4)
-        panic("M2 scheduler/timer/IPC integration test failed");
+        panic("M3 scheduler/APIC/IOAPIC/IPC integration test failed");
 
-    kprintf("ALL M2 KERNEL SELF-TESTS PASSED\n");
+    kprintf("ALL M3 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

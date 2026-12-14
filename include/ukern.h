@@ -75,6 +75,10 @@ void timer_stop(void);
 void timer_ack(void);
 u64 timer_ticks(void);
 u32 timer_frequency(void);
+const char *timer_source_name(void);
+bool timer_uses_apic(void);
+u64 timer_spurious_count(void);
+void timer_spurious_ack(void);
 
 /* ---- physical memory: bitmap allocator, first 1 GiB identity window ---- */
 void pmm_init(u64 mbi);
@@ -93,7 +97,54 @@ bool vm_map(u64 va, u64 pa, u64 flags);
 bool vm_unmap(u64 va, u64 *pa_out);
 bool vm_protect(u64 va, u64 flags);
 bool vm_translate(u64 va, u64 *pa_out, u64 *flags_out);
+bool vm_map_mmio(u64 va, u64 pa);
 bool vm_nx_enabled(void);
+
+/* ---- ACPI MADT and APIC platform description ---- */
+#define ACPI_MAX_IOAPICS 4
+#define ACPI_MAX_ISO 16
+typedef struct {
+    u8 id;
+    u64 address;
+    u32 gsi_base;
+} acpi_ioapic_info_t;
+typedef struct {
+    u8 source;
+    u32 gsi;
+    bool active_low;
+    bool level_triggered;
+} acpi_iso_info_t;
+typedef struct {
+    u64 lapic_address;
+    u32 flags;
+    u32 ioapic_count;
+    u32 override_count;
+    acpi_ioapic_info_t ioapics[ACPI_MAX_IOAPICS];
+    acpi_iso_info_t overrides[ACPI_MAX_ISO];
+} acpi_madt_info_t;
+
+bool acpi_madt_discover(acpi_madt_info_t *out);
+bool ioapic_init(const acpi_madt_info_t *madt, u32 local_apic_id);
+bool ioapic_route_gsi(u32 gsi, u8 vector, bool active_low,
+                      bool level_triggered, bool masked);
+bool ioapic_mask_gsi(u32 gsi, bool masked);
+bool ioapic_route_isa_irq(const acpi_madt_info_t *madt, u8 irq,
+                          u8 vector, bool masked);
+bool ioapic_selftest(void);
+u32 ioapic_count(void);
+
+/* External APIC vectors require an installed handler before an input is unmasked. */
+typedef void (*irq_handler_t)(u8 vector, void *context);
+bool irq_register_handler(u8 vector, irq_handler_t handler, void *context);
+bool irq_handler_registered(u8 vector);
+u64 irq_delivery_count(u8 vector);
+u64 irq_unhandled_count(void);
+void irq_dispatch(u8 vector);
+bool apic_timer_start(u32 hz);
+void apic_timer_stop(void);
+void apic_eoi(void);
+const char *apic_mode_name(void);
+u32 apic_local_id(void);
 
 /* ---- threads / interrupt-frame scheduler (single CPU, timer preemption) ---- */
 typedef struct { u64 label; u64 w[4]; } msg_t;

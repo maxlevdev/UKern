@@ -6,4 +6,4 @@ It loads the flat kernel image written after LBA 0, enables A20, enters 32-bit p
 
 The production kernel still expects a Multiboot2-compliant bootloader such as GRUB. The test loader does not implement a general disk/filesystem loader, does not parse a real firmware memory map and is not intended for installation or real hardware.
 
-M2's timer and preemptive scheduler are exercised after the kernel has completed its normal Multiboot2 hand-off and entered long mode.
+M3's ACPI discovery, xAPIC/x2APIC timer paths, IOAPIC masking, legacy PIC/PIT fallback, and preemptive scheduler are exercised after the kernel has completed its normal Multiboot2 hand-off and entered long mode. The same disk image is booted three times with distinct QEMU CPU feature sets: xAPIC, x2APIC, and APIC disabled.

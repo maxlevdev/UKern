@@ -97,13 +97,25 @@ run: $(BUILD)/run/disk.img
 		-serial stdio -display none -monitor none -no-reboot
 
 test: check $(BUILD)/test/disk.img
-	@set +e; timeout 20s qemu-system-x86_64 -machine pc -cpu qemu64,+nx -m 256M \
-		-drive file=$(BUILD)/test/disk.img,format=raw,if=ide -boot order=c \
-		-serial stdio -display none -monitor none -no-reboot \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04 >$(BUILD)/test/serial.log 2>&1; rc=$$?; \
-	cat $(BUILD)/test/serial.log; \
-	if [ $$rc -ne 33 ]; then echo "QEMU test failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
-	grep -q "ALL M2 KERNEL SELF-TESTS PASSED" $(BUILD)/test/serial.log
+	@set -eu; \
+	for mode in xapic x2apic legacy; do \
+		case "$$mode" in \
+			xapic) cpu='qemu64,+nx,+apic,-x2apic'; expected='timer: Local APIC xAPIC at 100 Hz' ;; \
+			x2apic) cpu='qemu64,+nx,+apic,+x2apic'; expected='timer: Local APIC x2APIC at 100 Hz' ;; \
+			legacy) cpu='qemu64,+nx,-apic'; expected='timer: fallback PIT 100 Hz' ;; \
+		esac; \
+		log=$(BUILD)/test/serial-$$mode.log; \
+		echo "=== QEMU $$mode integration test ==="; \
+		set +e; timeout 20s qemu-system-x86_64 -machine pc -cpu "$$cpu" -m 256M \
+			-drive file=$(BUILD)/test/disk.img,format=raw,if=ide -boot order=c \
+			-serial stdio -display none -monitor none -no-reboot \
+			-device isa-debug-exit,iobase=0xf4,iosize=0x04 >"$$log" 2>&1; rc=$$?; set -e; \
+		cat "$$log"; \
+		if [ "$$rc" -ne 33 ]; then echo "$$mode QEMU failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
+		grep -q "ALL M3 KERNEL SELF-TESTS PASSED" "$$log"; \
+		grep -q "$$expected" "$$log"; \
+		if [ "$$mode" = legacy ]; then grep -q "PASS: legacy PIC/PIT fallback path selected" "$$log"; fi; \
+	done
 
 iso: kernel.elf
 	@command -v grub-mkrescue >/dev/null || { echo "grub-mkrescue is required for ISO output"; exit 1; }
@@ -118,6 +130,6 @@ clean:
 help:
 	@echo "make         - cross-build x86_64 kernel.elf"
 	@echo "make check   - validate Multiboot2 header and ELF"
-	@echo "make test    - boot in QEMU BIOS harness and run kernel self-tests"
+	@echo "make test    - boot QEMU xAPIC + x2APIC + legacy PIC/PIT and run self-tests"
 	@echo "make run     - run kernel in QEMU (serial on stdio)"
 	@echo "make iso     - create a GRUB bootable ISO (requires grub-mkrescue)"
