@@ -131,7 +131,7 @@ The suite covers:
 - CPL3 task entry and exit, endpoint capability generation/attenuation/revocation, and table/slot capacity rejection.
 - Capability-denied user receive, permitted user send, separate-capability receive, cross-page user-copy preflight and user message copyout.
 
-The current QEMU test passes only when each profile prints `ALL M7 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+The current QEMU test passes only when each profile prints `ALL M8 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
 
 ## 11. Security and implementation limits
 
@@ -197,7 +197,7 @@ Denied capability lookup returns `-13`; invalid user memory returns `-14`; unkno
 
 The M6 user smoke task first attempts receive using a SEND-only endpoint capability and must receive `-EACCES`. It then sends a request to a kernel endpoint server. The server validates the request and sends a transformed reply. The user task receives that reply using a separate RECV-only capability, then exits with status `0x55`. The test verifies the reply was copied into user memory, the denied-call counter incremented once, the server observed the expected request, the capability lineage/revocation checks passed, and the user address space and CSpace are reclaimed.
 
-The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M7 KERNEL SELF-TESTS PASSED`.
+The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M8 KERNEL SELF-TESTS PASSED`.
 
 ### M6 baseline limits, updated by M7
 
@@ -233,3 +233,30 @@ The test-only BIOS harness now reads the kernel image in chunks of at most 120 s
 ### M7 limits
 
 The loader supports only fixed-address static `ET_EXEC`. It does not process relocations, `ET_DYN`, PIE, dynamic interpreters, TLS, or shared libraries. There is no VFS or file-backed demand paging; the sample ELF is embedded in the kernel image for the integration test. Unexpected user exceptions/page faults still panic the kernel. M7 is a verified loader and execution milestone, not a complete process environment or production security boundary.
+
+
+## 12. M8 read-only CPIO newc initramfs
+
+### Build and placement
+
+The cross-build produces a standalone static user ELF at `.build/user/user.elf`. `tools/mkinitramfs.py` packages it as `bin/init` together with `etc/motd` and the required parent directories in a deterministic CPIO `newc` archive. `tools/check_initramfs.py` independently validates the result. `arch/x86_64/initramfs_blob.S` places the archive in `.rodata.initramfs`; the linker includes it in the kernel's read-only/NX region. The old direct `user.elf` embedding object was removed.
+
+This is intentionally an embedded archive in M8. The kernel does not yet consume a separate Multiboot2 module or reserve a module's physical range from the boot memory map. Because the archive is part of `_kernel_start.._kernel_end`, the existing PMM kernel-image reservation also protects it from allocation.
+
+### Parser contract
+
+`initramfs_mount()` validates the complete archive before publishing a mounted view. It supports CPIO `070701` only. It validates the 110-byte header, all 13 hexadecimal fields used by newc, zero `c_check`, filename size and NUL termination, 4-byte name/data alignment, file payload bounds, file type, canonical relative path, duplicate names, entry-count limit and `TRAILER!!!` termination. Arithmetic helpers check additions and alignment before pointer use.
+
+The parser is read-only and allocation-free. Limits are 4 MiB per archive, 64 non-trailer entries and 255 bytes per path. Supported inode types are regular files and directories; directories must have empty payloads. Symlinks, hard-link semantics, devices, sockets, FIFOs and `070702` CRC archives are outside the supported profile.
+
+`initramfs_lookup()` accepts either `/path/to/file` or `path/to/file`, rejects empty, repeated, `.` and `..` path components, and returns a borrowed pointer into the archive for regular files. The caller must keep the mounted archive alive; there is no copy, mutation, file descriptor, open-count or unmount lifecycle.
+
+### Boot-time and end-to-end verification
+
+Kernel startup mounts the embedded archive, resolves `/etc/motd` and `/bin/init`, checks file metadata and exact motd bytes, and rejects invalid lookup paths. Negative tests mutate a scratch copy to verify rejection of a truncated trailer, bad magic, malformed hexadecimal fields, oversized filename length, traversal entry and duplicate path.
+
+The bytes returned by `/bin/init` are then passed directly to the M7 ELF64 loader. The existing tests still validate truncated and malformed ELF images, W+X and overlapping segments, PT_LOAD permissions, BSS, guarded stack, user argv, capability attenuation, user IPC and process exit. The three QEMU CPU profiles must each print `ALL M8 KERNEL SELF-TESTS PASSED`.
+
+### M8 limits
+
+M8 adds a small immutable archive-backed file namespace, not a general VFS. There is no external boot module, writable storage, mount namespace, file descriptor API, directory enumeration API, file-backed page fault, demand paging or archive integrity signature. The parser has strict static bounds but has not been fuzzed against a comprehensive external CPIO corpus. The kernel remains single-core and unexpected user faults can still panic it.

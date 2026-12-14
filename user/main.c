@@ -1,7 +1,7 @@
 #include "user.h"
 
-static const char expected_app_name[] __attribute__((used)) = "ukern-m7";
-volatile u64 initialized_probe = 0x6d375f454c463634ULL;
+static const char expected_app_name[] __attribute__((used)) = "ukern-m8";
+volatile u64 initialized_probe = 0x6d385f454c463634ULL;
 volatile u64 zero_initialized_probe;
 
 static u64 parse_hex(const char *text) {
@@ -25,7 +25,7 @@ u64 user_main(u64 argc, char **argv) {
     for (u32 i = 0; expected_app_name[i]; ++i)
         if (argv[0][i] != expected_app_name[i]) return 0xe7;
     if (argv[0][sizeof(expected_app_name) - 1] != '\0') return 0xe9;
-    if (initialized_probe != 0x6d375f454c463634ULL || zero_initialized_probe != 0)
+    if (initialized_probe != 0x6d385f454c463634ULL || zero_initialized_probe != 0)
         return 0xe8;
     zero_initialized_probe = 1;
     u64 send_cap = parse_hex(argv[1]);

@@ -1,0 +1,3 @@
+ukern M8
+Read-only CPIO newc initramfs mounted.
+User applications are loaded by path through the ELF64 loader.

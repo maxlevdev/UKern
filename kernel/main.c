@@ -1,9 +1,10 @@
 #include "ukern.h"
+#include "initramfs.h"
 
 #define TIMER_TEST_TICKS 40
-extern const u8 user_app_elf_start[], user_app_elf_end[];
+extern const u8 initramfs_start[], initramfs_end[];
 
-static u8 bad_elf_buffer[32768];
+static u8 bad_elf_buffer[65536];
 static endpoint_t ep_request = ENDPOINT_INIT;
 static endpoint_t ep_reply = ENDPOINT_INIT;
 static endpoint_t ep_user = ENDPOINT_INIT;
@@ -103,6 +104,14 @@ static void expect_elf_rejected(vm_space_t *space, const void *file,
         panic("ELF rejection leaked physical pages: %s",case_name);
 }
 
+static void expect_initramfs_rejected(const void *archive, usize size,
+                                      const char *case_name) {
+    initramfs_t rejected;
+    memset(&rejected, 0, sizeof(rejected));
+    if (initramfs_mount(&rejected, archive, size))
+        panic("initramfs accepted invalid archive: %s", case_name);
+}
+
 static void format_hex_argument(u64 value, char out[19]) {
     static const char digits[] = "0123456789abcdef";
     out[0] = '0'; out[1] = 'x';
@@ -113,11 +122,58 @@ static void format_hex_argument(u64 value, char out[19]) {
 
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M7\n");
+    kprintf("\nukern x86_64 microkernel / milestone M8\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
     pmm_init(mbi);
+
+    const usize initramfs_size = (usize)(initramfs_end - initramfs_start);
+    initramfs_t rootfs = {0};
+    if (!initramfs_size ||
+        !initramfs_mount(&rootfs, initramfs_start, initramfs_size))
+        panic("cannot mount embedded CPIO newc initramfs");
+    initramfs_file_t init_file, motd_file;
+    static const char expected_motd[] = "ukern M8\nRead-only CPIO newc initramfs mounted.\nUser applications are loaded by path through the ELF64 loader.\n";
+    if (!initramfs_lookup(&rootfs, "/bin/init", &init_file) ||
+        (init_file.mode & 0111U) == 0 || init_file.size < 64 ||
+        !initramfs_lookup(&rootfs, "etc/motd", &motd_file) ||
+        motd_file.size != sizeof(expected_motd) - 1 ||
+        memcmp(motd_file.data, expected_motd, sizeof(expected_motd) - 1) != 0 ||
+        initramfs_lookup(&rootfs, "/../bin/init", &motd_file) ||
+        initramfs_lookup(&rootfs, "/bin//init", &motd_file) ||
+        initramfs_lookup(&rootfs, "/bin", &motd_file) ||
+        initramfs_lookup(&rootfs, "/missing", &motd_file))
+        panic("initramfs path, metadata or read-only file lookup validation failed");
+
+    expect_initramfs_rejected(initramfs_start, initramfs_size - 1,
+                              "truncated CPIO trailer");
+    if (initramfs_size <= sizeof(bad_elf_buffer)) {
+        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        bad_elf_buffer[0] = 'X';
+        expect_initramfs_rejected(bad_elf_buffer, initramfs_size, "bad CPIO magic");
+        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer + 22, "zzzzzzzz", 8);
+        expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
+                                  "non-hexadecimal CPIO field");
+        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer + 94, "ffffffff", 8);
+        expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
+                                  "oversized CPIO filename length");
+        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        memcpy(bad_elf_buffer + 110, "../", 3);
+        expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
+                                  "directory traversal entry");
+        memcpy(bad_elf_buffer, initramfs_start, initramfs_size);
+        /* The second record is the `etc` directory; aliasing it to `bin` is a duplicate. */
+        memcpy(bad_elf_buffer + 116 + 110, "bin\0", 4);
+        expect_initramfs_rejected(bad_elf_buffer, initramfs_size,
+                                  "duplicate archive path");
+    }
+    kprintf("[test] PASS: CPIO newc initramfs mounted (%u entries, %lu bytes); /bin/init and /etc/motd resolved\n",
+            rootfs.entries, rootfs.size);
+    kprintf("[test] PASS: truncated, malformed-field, oversized-name, traversal and duplicate-path archives rejected\n");
+
     kernel_selftest();
     if (!cpu_tables_selftest())
         panic("TSS/IST self-test failed");
@@ -256,28 +312,29 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: address-space destroy rejects live thread references\n");
     vm_space_t *user_space=NULL;
     if (!vm_space_create(&user_space)) panic("cannot create ELF64 test address space");
-    const usize user_elf_size=(usize)(user_app_elf_end-user_app_elf_start);
+    const usize user_elf_size = init_file.size;
+    const u8 *user_elf = init_file.data;
     user_image_t user_image;
     if (user_elf_size < 64 || user_elf_size > sizeof(bad_elf_buffer))
-        panic("embedded user ELF is outside loader test buffer bounds");
-    expect_elf_rejected(user_space,user_app_elf_start,user_elf_size/2,
+        panic("/bin/init ELF is outside loader test buffer bounds");
+    expect_elf_rejected(user_space,user_elf,user_elf_size/2,
                         "truncated PT_LOAD payload");
-    memcpy(bad_elf_buffer,user_app_elf_start,user_elf_size);
+    memcpy(bad_elf_buffer,user_elf,user_elf_size);
     bad_elf_buffer[0]=0;
     expect_elf_rejected(user_space,bad_elf_buffer,user_elf_size,"bad ELF magic");
-    memcpy(bad_elf_buffer,user_app_elf_start,user_elf_size);
+    memcpy(bad_elf_buffer,user_elf,user_elf_size);
     u64 user_phoff=0;
     memcpy(&user_phoff,bad_elf_buffer+32,sizeof(user_phoff));
     u32 wx_flags=7; /* PF_R | PF_W | PF_X is forbidden by W^X. */
     memcpy(bad_elf_buffer+user_phoff+4,&wx_flags,sizeof(wx_flags));
     expect_elf_rejected(user_space,bad_elf_buffer,user_elf_size,"writable-executable PT_LOAD");
-    memcpy(bad_elf_buffer,user_app_elf_start,user_elf_size);
+    memcpy(bad_elf_buffer,user_elf,user_elf_size);
     u64 overlapping_vaddr=0x0000008001000000ULL;
     /* Second program header p_vaddr is phoff + 56 + 16. */
     memcpy(bad_elf_buffer+user_phoff+56+16,&overlapping_vaddr,sizeof(overlapping_vaddr));
     expect_elf_rejected(user_space,bad_elf_buffer,user_elf_size,"overlapping PT_LOAD pages");
-    if (!elf64_load(user_space,user_app_elf_start,user_elf_size,&user_image))
-        panic("cannot load embedded x86-64 ELF user application");
+    if (!elf64_load(user_space,user_elf,user_elf_size,&user_image))
+        panic("cannot load /bin/init from CPIO initramfs");
     u64 entry_flags=0, rodata_flags=0, data_flags=0, stack_flags=0;
     if (user_image.load_segments < 3 || user_image.image_pages < 3 ||
         !vm_space_translate(user_space,user_image.entry,NULL,&entry_flags) ||
@@ -294,10 +351,10 @@ void kmain(u64 mbi) {
         vm_space_translate(user_space,VM_USER_LIMIT-(ELF64_STACK_PAGES+1)*PAGE_SIZE,NULL,NULL) ||
         vm_space_translate(user_space,user_image.entry-PAGE_SIZE,NULL,NULL))
         panic("ELF64 PT_LOAD permission or initial stack validation failed");
-    thread_t *user_thread=thread_create_user("elf64-ring3",user_space,
+    thread_t *user_thread=thread_create_user("initramfs-ring3",user_space,
                                               user_image.entry,user_image.stack_pointer);
     if (!user_thread) panic("cannot create ELF64 CPL3 thread");
-    kprintf("[test] PASS: ELF64 ET_EXEC validated and loaded: entry=%lx segments=%u image-pages=%u stack-pages=%u\n",
+    kprintf("[test] PASS: initramfs /bin/init ELF64 ET_EXEC validated and loaded: entry=%lx segments=%u image-pages=%u stack-pages=%u\n",
             user_image.entry,user_image.load_segments,user_image.image_pages,user_image.stack_pages);
     kprintf("[test] PASS: malformed/truncated/W+X/overlapping ELF rejection leaves PMM unchanged\n");
     kprintf("[test] PASS: PT_LOAD RX/RW-NX permissions, zeroed BSS and guarded stack layout\n");
@@ -356,7 +413,7 @@ void kmain(u64 mbi) {
     format_hex_argument(user_recv_handle,recv_argument);
     const u64 user_probe_va=VM_USER_BASE+0x02000000ULL;
     format_hex_argument(user_probe_va,result_argument);
-    const char *user_argv[] = { "ukern-m7", send_argument, recv_argument, result_argument };
+    const char *user_argv[] = { "ukern-m8", send_argument, recv_argument, result_argument };
     if (!elf64_build_stack(user_space,&user_image,user_argv,4))
         panic("cannot build System V user initial stack");
     user_thread->frame->rsp=user_image.stack_pointer;
@@ -387,7 +444,7 @@ void kmain(u64 mbi) {
 
     thread_create("user-ipc-server",user_server,NULL);
     kprintf("[test] PASS: generation handles, attenuated rights and descendant revocation\n");
-    kprintf("[test] PASS: ELF64 user argv, result buffer and generation-bearing endpoint capabilities installed\n");
+    kprintf("[test] PASS: initramfs /bin/init argv, result buffer and generation-bearing endpoint capabilities installed\n");
     timer_start();
 
     /* These loops never yield: timer preemption must progress both address spaces. */
@@ -429,7 +486,7 @@ void kmain(u64 mbi) {
         sched_user_denied_count()!=1 || user_server_label!=0xcafe ||
         user_server_payload!=0x1122334455667788ULL ||
         ep_request.receives != 4 || ep_reply.receives != 4)
-        panic("M7 scheduler/APIC/ELF64/VM-domain/capability/IPC integration test failed");
+        panic("M8 scheduler/APIC/initramfs/ELF64/VM-domain/capability/IPC integration test failed");
 
     /* B's final leaf is unmapped and its empty tables are pruned. A retains a
        leaf so destroy() must recursively release its private subtree. */
@@ -450,7 +507,7 @@ void kmain(u64 mbi) {
        guarded-stack arena are reclaimed here. All post-baseline allocations
        (two address spaces, user frames/tables, and two private stacks) net to 0. */
     if (pmm_free_pages() != domain_free_before + 6)
-        panic("M7 physical-page accounting mismatch: before=%lu after=%lu",
+        panic("M8 physical-page accounting mismatch: before=%lu after=%lu",
               domain_free_before, pmm_free_pages());
     kprintf("[test] PASS: unmap prunes empty tables and destroy reclaims private trees\n");
     kprintf("[test] PASS: dead-thread guarded stacks and address-space pages reclaimed\n");
@@ -459,6 +516,6 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: ELF64 user IPC send/receive round trip, receive-right denial and copyin/copyout\n");
     kprintf("[test] PASS: capability table and address-space reclamation\n");
     kprintf("[test] PASS: Ring 3 ELF64 application IPC roundtrip and exit status=%lx, denied syscalls=%lu\n",sched_user_last_status(),sched_user_denied_count());
-    kprintf("ALL M7 KERNEL SELF-TESTS PASSED\n");
+    kprintf("ALL M8 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

@@ -5,6 +5,7 @@ LD      := ld.lld
 OBJCOPY := llvm-objcopy
 NM      := llvm-nm
 BUILD   := .build
+INITRAMFS := $(BUILD)/initramfs.cpio
 
 CFLAGS  := --target=$(TARGET) -std=gnu11 -O2 -g -Wall -Wextra -Werror \
            -Iinclude -ffreestanding -fno-builtin -fno-pic -fno-pie \
@@ -26,16 +27,18 @@ OBJS   := $(patsubst %.c,$(BUILD)/%.o,$(C_SRCS)) \
           $(patsubst %.S,$(BUILD)/%.o,$(S_SRCS))
 TEST_OBJS := $(filter-out $(BUILD)/kernel/main.o $(BUILD)/kernel/lib.o,$(OBJS))
 
-.PHONY: all clean run iso check test help user
+.PHONY: all clean run iso check test help user initramfs
 all: kernel.elf
 
 user: $(BUILD)/user/user.elf
+
+initramfs: $(INITRAMFS)
 
 kernel.elf: $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 	@llvm-readelf -h $@ | grep -E 'Class:|Machine:|Entry point'
 
-$(BUILD)/%.o: %.c include/ukern.h
+$(BUILD)/%.o: %.c include/ukern.h include/initramfs.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -57,12 +60,18 @@ $(BUILD)/user/user.elf: $(BUILD)/user/main.o $(BUILD)/user/start.o user/linker.l
 		$(BUILD)/user/start.o $(BUILD)/user/main.o
 	@llvm-readelf -h -l $@ | grep -E 'Class:|Machine:|Entry point|LOAD'
 
-$(BUILD)/arch/x86_64/user_blob.o: arch/x86_64/user_blob.S $(BUILD)/user/user.elf
+$(INITRAMFS): $(BUILD)/user/user.elf tools/mkinitramfs.py tools/check_initramfs.py rootfs/etc/motd
+	@mkdir -p $(@D)
+	python3 tools/mkinitramfs.py $@ bin/init=$(BUILD)/user/user.elf etc/motd=rootfs/etc/motd
+	python3 tools/check_initramfs.py $@
+
+$(BUILD)/arch/x86_64/initramfs_blob.o: arch/x86_64/initramfs_blob.S $(INITRAMFS)
 	@mkdir -p $(@D)
 	$(CC) $(ASFLAGS) -c $< -o $@
 
 check: kernel.elf
 	python3 tools/check_multiboot.py kernel.elf
+	python3 tools/check_initramfs.py $(INITRAMFS)
 	@llvm-readelf -l kernel.elf
 
 # The run/test path uses a tiny BIOS sector only as a local QEMU harness.
@@ -86,7 +95,7 @@ $(BUILD)/run/boot.bin: $(BUILD)/run/boot.o
 $(BUILD)/run/disk.img: $(BUILD)/run/boot.bin $(BUILD)/run/kernel.bin tools/build_test_disk.py
 	python3 tools/build_test_disk.py $(BUILD)/run/boot.bin $(BUILD)/run/kernel.bin $@
 
-$(BUILD)/test/main.o: kernel/main.c include/ukern.h
+$(BUILD)/test/main.o: kernel/main.c include/ukern.h include/initramfs.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -DUKERN_QEMU_TEST -c $< -o $@
 
@@ -137,7 +146,7 @@ test: check $(BUILD)/test/disk.img
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04 >"$$log" 2>&1; rc=$$?; set -e; \
 		cat "$$log"; \
 		if [ "$$rc" -ne 33 ]; then echo "$$mode QEMU failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
-		grep -q "ALL M7 KERNEL SELF-TESTS PASSED" "$$log"; \
+		grep -q "ALL M8 KERNEL SELF-TESTS PASSED" "$$log"; \
 		grep -q "$$expected" "$$log"; \
 		if [ "$$mode" = legacy ]; then grep -q "PASS: legacy PIC/PIT fallback path selected" "$$log"; fi; \
 	done
@@ -155,6 +164,7 @@ clean:
 help:
 	@echo "make         - cross-build x86_64 kernel.elf"
 	@echo "make user    - build the freestanding x86-64 user ELF"
+	@echo "make initramfs - build and validate the read-only CPIO newc root archive"
 	@echo "make check   - validate Multiboot2 header and ELF"
 	@echo "make test    - boot QEMU xAPIC + x2APIC + legacy PIC/PIT and run self-tests"
 	@echo "make run     - run kernel in QEMU (serial on stdio)"

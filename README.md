@@ -1,8 +1,8 @@
 # ukern
 
-**ukern** is an x86-64 microkernel research prototype. It explores physical and virtual memory management, CPU exceptions and interrupts, preemptive scheduling, CR3-based address spaces, CPL3 execution, typed capabilities, synchronous IPC, and a bounded ELF64 application loader. It is not a general-purpose operating system or a security-certified kernel.
+**ukern** is an x86-64 microkernel research prototype. It explores physical and virtual memory management, CPU exceptions and interrupts, preemptive scheduling, CR3-based address spaces, CPL3 execution, typed capabilities, synchronous IPC, a bounded ELF64 loader, and a read-only initramfs file namespace. It is not a general-purpose operating system or a security-certified kernel.
 
-> **Current milestone: M7.0.0 — static ELF64 user applications.** The kernel and user application are cross-built on ARM64 Termux for x86-64. The integrated QEMU matrix covers xAPIC, x2APIC, and legacy PIC/PIT.
+> **Current milestone: M8.0.0 — read-only CPIO newc initramfs and path-based ELF loading.** The kernel and user application are cross-built on ARM64 Termux for x86-64. The integrated QEMU matrix covers xAPIC, x2APIC, and legacy PIC/PIT.
 
 ## Implemented subsystems
 
@@ -21,18 +21,27 @@
 | Capabilities | Generation handles, endpoint type, SEND/RECV/GRANT, attenuation, lineage revocation | 32 tables × 16 slots; endpoint objects only |
 | User IPC | Capability-checked send/receive and page-wise copyin/copyout | Synchronous rendezvous; no timeout/cancel or cross-core transport |
 | ELF64 loader | Bounded static `ET_EXEC`, `PT_LOAD`, BSS zeroing, RX/R/RW-NX, argv/auxv stack | No `ET_DYN`, PIE, relocation, interpreter, TLS, or dynamic linker |
+| Initramfs | Bounded CPIO `newc` parser, canonical-path lookup, regular files/directories, duplicate rejection | Read-only archive embedded in kernel; no writable VFS or external boot module |
+
+## M8: read-only initramfs and path-based program loading
+
+The user ELF is no longer embedded as a standalone ELF blob. The build first produces `.build/user/user.elf`, packages it as `/bin/init` in a CPIO `newc` archive, and adds `/etc/motd`. The archive is embedded in the kernel's read-only `.rodata` section and mounted by `initramfs_mount()` during kernel startup.
+
+The kernel parser accepts the `070701` newc format and uses no heap allocation. It bounds the archive to 4 MiB, the namespace to 64 entries, and paths to 255 bytes. It validates header fields, hexadecimal values, NUL-terminated names, alignment and data bounds, supported regular-file/directory types, canonical relative paths, duplicate names, and the final `TRAILER!!!` record. Lookup accepts a canonical absolute or relative path and returns a read-only view of a regular file's bytes and mode.
+
+The startup test looks up `/etc/motd` and `/bin/init`, rejects traversal and malformed paths, and feeds the bytes returned for `/bin/init` into the existing static ELF64 loader. The resulting user program still enters Ring 3, validates initialized data and BSS, exercises capability-checked IPC, and exits with status `0x55`.
+
+The CPIO parser intentionally rejects `070702` CRC archives, symlinks, devices, sockets, and unsupported entry types. The archive itself is currently linked into the kernel image with `.incbin`; it is not yet a separate Multiboot2 module supplied by GRUB, and it is not writable. This milestone is a bounded read-only file namespace, not a general VFS.
 
 ## M7: ELF64 loading and process entry
 
-The user application is built separately as `.build/user/user.elf` and embedded into the kernel as a read-only test image. The kernel loader consumes the same ELF bytes as a file-backed application; it does not execute a hard-coded machine-code test blob.
+M7 introduced the bounded static ELF64 loader. The supported format is little-endian ELF64, `EM_X86_64`, `ET_EXEC`. The loader validates ELF and program-header sizes, file bounds and arithmetic overflow, supported segment flags, virtual-address bounds, page alignment, entry-point containment in an executable segment, and non-overlapping page-rounded `PT_LOAD` regions. It rejects writable-executable segments, malformed/truncated files, `PT_INTERP`, `PT_DYNAMIC`, and `PT_TLS`.
 
-The supported format is little-endian ELF64, `EM_X86_64`, `ET_EXEC`. The loader validates the ELF and program-header sizes, file bounds and arithmetic overflow, supported segment flags, virtual-address bounds, page alignment, entry-point containment in an executable segment, and non-overlapping page-rounded `PT_LOAD` regions. It rejects writable-executable segments, malformed/truncated files, `PT_INTERP`, `PT_DYNAMIC`, and `PT_TLS`.
+Each `PT_LOAD` segment receives its own user pages with permissions derived from `p_flags`. The application demonstrates three separate regions: RX text, read-only/NX data, and RW/NX data/BSS. PMM supplies zero-filled pages, so the `p_memsz - p_filesz` BSS tail starts at zero. Failed mappings are rolled back.
 
-Each `PT_LOAD` segment receives its own user pages with permissions derived from `p_flags`. The M7 application demonstrates three separate regions: RX text, read-only/NX data, and RW/NX data/BSS. PMM supplies zero-filled pages, so the `p_memsz - p_filesz` BSS tail starts at zero. Failed mappings are rolled back.
+The initial user stack is four pages with an unmapped lower guard page. The stack builder writes NUL-terminated argument strings, `argc`, `argv[]`, the `argv` terminator, an empty `envp`, and a minimal auxiliary vector containing `AT_PAGESZ`, `AT_ENTRY`, and `AT_NULL`. The initial stack pointer is 16-byte aligned. It accepts at most eight arguments, each shorter than 128 bytes, with at most 512 total string bytes.
 
-The initial user stack is four pages with an unmapped lower guard page. The stack builder writes NUL-terminated argument strings, `argc`, `argv[]`, the `argv` terminator, an empty `envp`, and a minimal auxiliary vector containing `AT_PAGESZ`, `AT_ENTRY`, and `AT_NULL`. The initial stack pointer is 16-byte aligned. The argument limit is eight strings and 512 total string bytes, with each string shorter than 128 bytes.
-
-The bundled user runtime consists of `user/start.S`, `user/main.c`, and `user/user.h`. `_start` reads `argc` and `argv` from the initial stack, calls `user_main`, then terminates through syscall 1. The sample app receives SEND and RECV endpoint handles as arguments and exercises the M6 capability-checked IPC path from CPL3.
+The bundled user runtime consists of `user/start.S`, `user/main.c`, and `user/user.h`. `_start` reads `argc` and `argv` from the initial stack, calls `user_main`, then terminates through syscall 1. M8 now obtains those same ELF bytes through `/bin/init` in the initramfs instead of linking a standalone ELF blob.
 
 ## M6 capability and syscall ABI retained
 
@@ -55,8 +64,9 @@ Denied capability lookup returns `-13` (`EACCES`); invalid user memory returns `
 ```sh
 cd ~/pipeline/sandbox/mnemo/ukern
 make clean
-make user       # optional: build the user ELF separately
-make -j2        # builds the user ELF, embeds it, and builds the kernel
+make user       # optional: build the freestanding user ELF
+make initramfs  # build and independently validate the CPIO archive
+make -j2        # builds the user ELF, initramfs and kernel
 make check
 make test
 ```
@@ -67,26 +77,28 @@ make test
 - x2APIC: `qemu64,+nx,+apic,+x2apic`
 - legacy: `qemu64,+nx,-apic`
 
-Each profile must print `ALL M7 KERNEL SELF-TESTS PASSED` and exit through the QEMU debug-exit device. The integration suite preserves previous VM, scheduler, APIC, capability and IPC checks. M7 adds truncated/bad-magic/W+X/overlapping-PT_LOAD rejection with PMM accounting, PT_LOAD permission checks, BSS-zero verification, stack/guard validation, argv parsing, and execution of the embedded ELF application in Ring 3.
+Each profile must print `ALL M8 KERNEL SELF-TESTS PASSED` and exit through the QEMU debug-exit device. M8 adds kernel-side validation for truncated archives, malformed fields and magic, oversized name lengths, path traversal, duplicate paths, path lookup and ELF loading from `/bin/init`. It retains the M3–M7 VM, scheduler, APIC, capability, IPC and ELF loader regression tests.
 
-The QEMU BIOS harness is test-only. It reads the 82 KiB kernel image in chunks of at most 120 sectors into a 512 KiB staging window, fabricates a Multiboot2 handoff, and jumps to the kernel's normal entry point. This does not verify GRUB, UEFI, or a real firmware memory map.
+The test-only BIOS harness fabricates a Multiboot2 handoff and jumps to the kernel's normal entry point. The latest M8 test kernel binary is approximately 84 KiB and is read in chunks of at most 120 sectors into the 512 KiB staging window. This does not verify GRUB, UEFI, or a real firmware memory map.
 
 ## Known limitations — not claimed as complete
 
-M7 proves one static ELF64 application can be validated, mapped, entered at CPL3, communicate through capabilities, and exit. It is still not a general-purpose or production-safe process environment.
+M8 proves that a bounded read-only CPIO archive can be validated, queried by path, and used as the source for a static ELF64 user application. It is still not a general-purpose or production-safe process environment.
 
-1. No `ET_DYN`, PIE, relocations, dynamic linker, shared libraries, interpreter, TLS, demand paging, or file system.
-2. User exceptions and page faults still panic the kernel; there is no per-process fault recovery.
-3. Capability objects are endpoint-only; memory/IRQ capabilities and capability transfer through IPC are not implemented.
-4. No timeout, cancellation, endpoint close protocol, or asynchronous IPC queues.
-5. The scheduler is single-core; no SMP locks, AP bring-up, per-CPU run queues, or TLB shootdown.
-6. PMM and physical translation cover the first 1 GiB; the kernel retains the broad identity map.
-7. No PCI enumeration, MSI/MSI-X, real device drivers, VFS, file system, or network stack.
-8. GRUB/UEFI boot and real-hardware execution have not been validated.
+1. No `ET_DYN`, PIE, relocations, dynamic linker, shared libraries, interpreter, TLS, or demand paging.
+2. Initramfs is linked into the kernel as read-only data. There is no external Multiboot2 initrd module, writable filesystem, VFS, file descriptors, or file-backed demand paging.
+3. The parser supports `070701` regular files and directories only; no CRC variant, symlinks, device nodes, or archive mutation.
+4. User exceptions and page faults still panic the kernel; there is no per-process fault recovery.
+5. Capability objects are endpoint-only; memory/IRQ capabilities and capability transfer through IPC are not implemented.
+6. No timeout, cancellation, endpoint close protocol, or asynchronous IPC queues.
+7. The scheduler is single-core; no SMP locks, AP bring-up, per-CPU run queues, or TLB shootdown.
+8. PMM and physical translation cover the first 1 GiB; the kernel retains the broad identity map.
+9. No PCI enumeration, MSI/MSI-X, real device drivers, or network stack.
+10. GRUB/UEFI boot and real-hardware execution have not been validated.
 
 The kernel remains a bring-up and architecture research project. Do not treat it as suitable for untrusted workloads or production use; test only in an isolated virtual machine.
 
 ## Architecture documentation
 
-- `docs/ARCHITECTURE.md` — boot, paging, scheduling, capabilities, IPC, ELF loader and limits.
+- `docs/ARCHITECTURE.md` — boot, paging, scheduling, capabilities, IPC, ELF loader, initramfs and limits.
 - `tools/qemu_boot/README.md` — test BIOS loader and QEMU integration profiles.
