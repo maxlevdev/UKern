@@ -112,7 +112,7 @@ test: check $(BUILD)/test/disk.img
 			-device isa-debug-exit,iobase=0xf4,iosize=0x04 >"$$log" 2>&1; rc=$$?; set -e; \
 		cat "$$log"; \
 		if [ "$$rc" -ne 33 ]; then echo "$$mode QEMU failed (exit $$rc; expected debug-exit 33)"; exit 1; fi; \
-		grep -q "ALL M5 KERNEL SELF-TESTS PASSED" "$$log"; \
+		grep -q "ALL M6 KERNEL SELF-TESTS PASSED" "$$log"; \
 		grep -q "$$expected" "$$log"; \
 		if [ "$$mode" = legacy ]; then grep -q "PASS: legacy PIC/PIT fallback path selected" "$$log"; fi; \
 	done

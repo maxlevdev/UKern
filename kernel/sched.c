@@ -11,7 +11,7 @@ static thread_t *cur;
 static u64 context_switches;
 static u64 preempt_switches;
 static thread_t *reap_pending;
-static u64 user_exit_count, user_last_status;
+static u64 user_exit_count, user_last_status, user_denied_count;
 
 thread_t *current(void) {
     return cur;
@@ -62,6 +62,11 @@ static void reap_thread_stack(thread_t *t) {
         return;
     if (!vm_kernel_stack_free(t->stack_pa, t->stack_va))
         panic("cannot reclaim dead thread %u kernel stack", t->id);
+    if (t->caps) {
+        if (!cap_table_destroy(t->caps))
+            panic("cannot reclaim dead thread %u capability table", t->id);
+        t->caps = NULL;
+    }
     t->stack_pa = 0;
     t->stack_va = 0;
     t->frame = NULL;
@@ -264,6 +269,13 @@ thread_t *thread_create_user(const char *name, vm_space_t *space,
     t->stack_va = stack_va;
     t->space = space;
     t->state = T_READY;
+    if (!cap_table_create(&t->caps)) {
+        t->state = T_DEAD;
+        (void)vm_kernel_stack_free(stack_pa, stack_va);
+        --thread_count;
+        irq_restore(flags);
+        return NULL;
+    }
 
     u64 *sp = (u64 *)(stack_va + PAGE_SIZE);
     *--sp = 0x1b;                 /* user SS (GDT user data | RPL3) */
@@ -291,16 +303,54 @@ thread_t *thread_create_user(const char *name, vm_space_t *space,
 trapframe_t *sched_user_syscall(trapframe_t *frame) {
     if (!frame || (frame->cs & 3) != 3 || !cur || cur->state != T_RUNNING)
         panic("invalid user syscall origin");
-    if (frame->rax != 1)
-        panic("unsupported user syscall %lu", frame->rax);
-    user_last_status = frame->rdi;
-    ++user_exit_count;
-    cur->state = T_DEAD;
-    return schedule_from_frame(frame, false);
+
+    /* ABI: 1=exit(status), 2=endpoint_send(handle, user_msg),
+       3=endpoint_recv(handle, user_msg). Errors are negative errno values. */
+    if (frame->rax == 1) {
+        user_last_status = frame->rdi;
+        ++user_exit_count;
+        cur->state = T_DEAD;
+        return schedule_from_frame(frame, false);
+    }
+
+    if (frame->rax == 2 || frame->rax == 3) {
+        u32 required = frame->rax == 2 ? CAP_RIGHT_SEND : CAP_RIGHT_RECV;
+        void *object = NULL;
+        if (!cur->caps || !cap_lookup(cur->caps, frame->rdi,
+                                      CAP_TYPE_ENDPOINT, required, &object)) {
+            ++user_denied_count;
+            frame->rax = (u64)-13; /* EACCES */
+            return frame;
+        }
+        msg_t message;
+        if (frame->rax == 2) {
+            if (!vm_copy_from_user(cur->space, &message, frame->rsi,
+                                   sizeof(message))) {
+                frame->rax = (u64)-14; /* EFAULT */
+                return frame;
+            }
+            ipc_send((endpoint_t *)object, &message);
+            frame->rax = 0;
+            return frame;
+        }
+        ipc_recv((endpoint_t *)object, &message);
+        if (!vm_copy_to_user(cur->space, frame->rsi, &message,
+                             sizeof(message))) {
+            frame->rax = (u64)-14; /* EFAULT */
+            return frame;
+        }
+        frame->rax = 0;
+        return frame;
+    }
+
+    frame->rax = (u64)-38; /* ENOSYS */
+    return frame;
 }
 
 u64 sched_user_exit_count(void) { return user_exit_count; }
 u64 sched_user_last_status(void) { return user_last_status; }
+u64 sched_user_denied_count(void) { return user_denied_count; }
+cap_table_t *thread_cap_table(thread_t *thread) { return thread ? thread->caps : NULL; }
 
 thread_t *thread_create(const char *name, void (*fn)(void *), void *arg) {
     return thread_create_in_space(name, fn, arg, NULL);

@@ -38,6 +38,7 @@ static u8 nmi_stack[PAGE_SIZE * 2] __attribute__((aligned(16)));
 
 extern u64 isr_table[50];
 extern u64 external_isr_table[160];
+extern void isr240(void);
 extern void isr255(void);
 extern u8 boot_stack_top[];
 
@@ -111,7 +112,7 @@ void idt_init(void) {
     for (u32 i = 0; i < 160; ++i)
         idt_set_gate(0x50 + i, external_isr_table[i], 0, 0x8e);
 
-    idt_set_gate(0x80, external_isr_table[0x80 - 0x50], 0, 0xee);
+    idt_set_gate(0xf0, (u64)isr240, 0, 0xee); /* dedicated CPL3 syscall gate */
     idt_set_gate(255, (u64)isr255, 0, 0x8e); /* APIC spurious vector */
     struct idt_ptr idtr = {
         .limit = (u16)(sizeof(idt) - 1),
@@ -120,7 +121,7 @@ void idt_init(void) {
     __asm__ volatile("lidt %0" :: "m"(idtr) : "memory");
     kprintf("cpu: GDT/TSS loaded (TR=0x28), IST1=#DF, IST2=NMI\n");
     kprintf("idt: exceptions 0-31, legacy IRQ 32-47, reschedule 48, "
-            "APIC timer 49, device IRQ 0x50-0xef, spurious 255\n");
+            "APIC timer 49, device IRQ 0x50-0xef, syscall 0xf0, spurious 255\n");
 }
 
 bool cpu_tables_selftest(void) {
@@ -137,7 +138,8 @@ bool cpu_tables_selftest(void) {
            idt[8].ist == 1 && idt[2].ist == 2 &&
            idt[32].attr == 0x8e && idt[48].attr == 0x8e &&
            idt[49].attr == 0x8e && idt[0x50].attr == 0x8e &&
-           idt[0xef].attr == 0x8e && idt[0x80].attr == 0xee && idt[255].attr == 0x8e;
+           idt[0xef].attr == 0x8e && idt[0x80].attr == 0x8e &&
+           idt[0xf0].attr == 0xee && idt[255].attr == 0x8e;
 }
 
 trapframe_t *trap_dispatch(trapframe_t *f) {
@@ -163,7 +165,7 @@ trapframe_t *trap_dispatch(trapframe_t *f) {
         return f; /* APIC spurious vectors are not acknowledged with EOI. */
     }
 
-    if (f->vector == 0x80)
+    if (f->vector == 0xf0)
         return sched_user_syscall(f);
 
     if (f->vector >= 0x50 && f->vector <= 0xef) {

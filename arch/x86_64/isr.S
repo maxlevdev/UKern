@@ -71,6 +71,7 @@ ISR_NOERR 47
 /* Kernel-only software reschedule interrupt and Local APIC timer. */
 ISR_NOERR 48
 ISR_NOERR 49
+ISR_NOERR 240              /* dedicated DPL3 syscall gate, outside device IRQ range */
 
 /* Local APIC spurious vector. It must return without issuing an EOI. */
 ISR_NOERR 255

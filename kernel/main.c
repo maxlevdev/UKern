@@ -2,9 +2,15 @@
 
 #define TIMER_TEST_TICKS 40
 extern const u8 user_test_blob_start[], user_test_blob_end[];
+extern u8 user_test_handle_imm[], user_test_message_imm[];
+extern u8 user_test_send_handle_imm[], user_test_send_message_imm[];
+extern u8 user_test_recv_handle_imm[], user_test_recv_message_imm[];
 
 static endpoint_t ep_request = ENDPOINT_INIT;
 static endpoint_t ep_reply = ENDPOINT_INIT;
+static endpoint_t ep_user = ENDPOINT_INIT;
+static volatile u32 user_server_done;
+static volatile u64 user_server_label, user_server_payload;
 static volatile u32 demo_done;
 static volatile u32 stop_workers;
 static volatile u32 workers_done;
@@ -48,6 +54,20 @@ static void server(void *arg) {
     }
 }
 
+static void user_server(void *arg) {
+    (void)arg;
+    msg_t message;
+    ipc_recv(&ep_user, &message);
+    if (message.label != 0xcafe || message.w[0] != 0x1122334455667788ULL)
+        panic("user IPC payload mismatch");
+    user_server_label = message.label;
+    user_server_payload = message.w[0];
+    message.label += 1;
+    message.w[0] ^= 0xffffffffffffffffULL;
+    ipc_send(&ep_user, &message);
+    user_server_done = 1;
+}
+
 static void client(void *arg) {
     (void)arg;
     for (u64 i = 0; i < 4; ++i) {
@@ -77,7 +97,7 @@ static void cpu_bound_worker(void *arg) {
 
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M5\n");
+    kprintf("\nukern x86_64 microkernel / milestone M6\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
@@ -90,6 +110,7 @@ void kmain(u64 mbi) {
 
     endpoint_init(&ep_request);
     endpoint_init(&ep_reply);
+    endpoint_init(&ep_user);
     sched_init();
 
     thread_t *server_thread = thread_create("ipc-server", server, NULL);
@@ -219,15 +240,100 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: address-space destroy rejects live thread references\n");
     vm_space_t *user_space=NULL; if (!vm_space_create(&user_space)) panic("cannot create CPL3 test space");
     const u64 user_code_va=VM_USER_BASE+0x01000000ULL, user_stack_va=VM_USER_BASE+0x01002000ULL;
-    u64 code_pa=0, stack_pa=0; usize blob=(usize)(user_test_blob_end-user_test_blob_start);
-    if (!blob || blob>PAGE_SIZE || !vm_space_map_new(user_space,user_code_va,VM_USER|VM_EXEC,&code_pa) || !vm_space_map_new(user_space,user_stack_va,VM_USER|VM_WRITE,&stack_pa)) panic("cannot map CPL3 code/stack");
+    const u64 user_message_va=VM_USER_BASE+0x01004000ULL;
+    u64 code_pa=0, stack_pa=0, message_pa=0; usize blob=(usize)(user_test_blob_end-user_test_blob_start);
+    if (!blob || blob>PAGE_SIZE || !vm_space_map_new(user_space,user_code_va,VM_USER|VM_EXEC,&code_pa) || !vm_space_map_new(user_space,user_stack_va,VM_USER|VM_WRITE,&stack_pa) || !vm_space_map_new(user_space,user_message_va,VM_USER|VM_WRITE,&message_pa)) panic("cannot map CPL3 code/stack/message");
     memcpy((void *)code_pa,user_test_blob_start,blob);
-    if (!thread_create_user("ring3-smoke",user_space,user_code_va,user_stack_va+PAGE_SIZE-16)) panic("cannot create CPL3 thread");
-    kprintf("[test] PASS: CPL3 task prepared with RX code and RW/NX stack\n");
+    msg_t user_message={.label=0xcafe,.w={0x1122334455667788ULL,0x99,0xaa,0xbb}};
+    memcpy((void *)message_pa,&user_message,sizeof(user_message));
+    thread_t *user_thread=thread_create_user("ring3-smoke",user_space,user_code_va,user_stack_va+PAGE_SIZE-16);
+    if (!user_thread) panic("cannot create CPL3 thread");
+
+    cap_table_t *kernel_caps=NULL, *probe_caps=NULL;
+    u64 root_handle=0, probe_handle=0, user_send_handle=0, user_recv_handle=0;
+    if (!cap_table_create(&kernel_caps) || !cap_table_create(&probe_caps) ||
+        !cap_install(kernel_caps,CAP_TYPE_ENDPOINT,&ep_user,
+                     CAP_RIGHT_SEND|CAP_RIGHT_RECV|CAP_RIGHT_GRANT,&root_handle) ||
+        !cap_derive(kernel_caps,root_handle,probe_caps,CAP_RIGHT_SEND,&probe_handle) ||
+        !cap_lookup(probe_caps,probe_handle,CAP_TYPE_ENDPOINT,CAP_RIGHT_SEND,NULL) ||
+        cap_lookup(probe_caps,probe_handle,CAP_TYPE_ENDPOINT,CAP_RIGHT_RECV,NULL))
+        panic("capability derivation/rights attenuation failed");
+    u64 stale_root_handle = root_handle;
+    if (!cap_revoke(kernel_caps,root_handle) ||
+        cap_lookup(kernel_caps,stale_root_handle,CAP_TYPE_ENDPOINT,CAP_RIGHT_SEND,NULL) ||
+        cap_lookup(probe_caps,probe_handle,CAP_TYPE_ENDPOINT,CAP_RIGHT_SEND,NULL))
+        panic("capability parent revocation did not invalidate stale descendants");
+    if (!cap_table_destroy(probe_caps) ||
+        !cap_install(kernel_caps,CAP_TYPE_ENDPOINT,&ep_user,
+                     CAP_RIGHT_SEND|CAP_RIGHT_RECV|CAP_RIGHT_GRANT,&root_handle) ||
+        !cap_derive(kernel_caps,root_handle,thread_cap_table(user_thread),
+                    CAP_RIGHT_SEND,&user_send_handle) ||
+        !cap_derive(kernel_caps,root_handle,thread_cap_table(user_thread),
+                    CAP_RIGHT_RECV,&user_recv_handle) ||
+        root_handle==stale_root_handle)
+        panic("cannot install attenuated user endpoint capabilities");
+
+    cap_table_t *capacity_caps=NULL;
+    u64 capacity_handles[16], overflow_handle=0;
+    if (!cap_table_create(&capacity_caps)) panic("cannot create capability capacity-test table");
+    for (u32 i=0;i<16;i++)
+        if (!cap_install(capacity_caps,CAP_TYPE_ENDPOINT,&ep_user,CAP_RIGHT_SEND,&capacity_handles[i]))
+            panic("capability table filled before documented slot limit");
+    if (cap_live_count(capacity_caps)!=16 ||
+        cap_install(capacity_caps,CAP_TYPE_ENDPOINT,&ep_user,CAP_RIGHT_SEND,&overflow_handle) ||
+        cap_derive(thread_cap_table(user_thread),user_send_handle,capacity_caps,CAP_RIGHT_SEND,&overflow_handle))
+        panic("capability table capacity or attenuated derivation check failed");
+    if (!cap_table_destroy(capacity_caps)) panic("cannot destroy capability capacity-test table");
+
+    /* Two tables are already live (kernel root and user CSpace). Exhaust all
+       remaining 30 fixed table slots and verify the next allocation fails. */
+    cap_table_t *pool_tables[30];
+    for (u32 i=0;i<30;i++)
+        if (!cap_table_create(&pool_tables[i]))
+            panic("capability table pool exhausted before 32 live tables");
+    cap_table_t *pool_overflow=NULL;
+    if (cap_table_create(&pool_overflow))
+        panic("capability table pool accepted a 33rd live table");
+    for (u32 i=0;i<30;i++)
+        if (!cap_table_destroy(pool_tables[i]))
+            panic("cannot destroy capability table pool test slot %u",i);
+
+    memcpy((void *)(code_pa+(u64)(user_test_handle_imm-user_test_blob_start)),
+           &user_send_handle,sizeof(user_send_handle));
+    memcpy((void *)(code_pa+(u64)(user_test_message_imm-user_test_blob_start)),
+           &user_message_va,sizeof(user_message_va));
+    memcpy((void *)(code_pa+(u64)(user_test_send_handle_imm-user_test_blob_start)),
+           &user_send_handle,sizeof(user_send_handle));
+    memcpy((void *)(code_pa+(u64)(user_test_send_message_imm-user_test_blob_start)),
+           &user_message_va,sizeof(user_message_va));
+    memcpy((void *)(code_pa+(u64)(user_test_recv_handle_imm-user_test_blob_start)),
+           &user_recv_handle,sizeof(user_recv_handle));
+    memcpy((void *)(code_pa+(u64)(user_test_recv_message_imm-user_test_blob_start)),
+           &user_message_va,sizeof(user_message_va));
+    msg_t copy_probe;
+    if (!vm_copy_from_user(user_space,&copy_probe,user_message_va,sizeof(copy_probe)) ||
+        copy_probe.label!=user_message.label || copy_probe.w[0]!=user_message.w[0] ||
+        vm_copy_to_user(user_space,user_code_va,&user_message,sizeof(user_message)) ||
+        vm_copy_from_user(user_space,&copy_probe,user_message_va+PAGE_SIZE,sizeof(copy_probe)))
+        panic("user copyin/copyout permission or range validation failed");
+    u64 page_end_sentinel = 0x55aa55aa55aa55aaULL;
+    u64 page_end_probe = 0;
+    if (!vm_copy_to_user(user_space,user_message_va+PAGE_SIZE-sizeof(u64),
+                         &page_end_sentinel,sizeof(page_end_sentinel)) ||
+        vm_copy_to_user(user_space,user_message_va+PAGE_SIZE-sizeof(u64),
+                        &user_message,sizeof(user_message)) ||
+        !vm_copy_from_user(user_space,&page_end_probe,
+                           user_message_va+PAGE_SIZE-sizeof(u64),sizeof(page_end_probe)) ||
+        page_end_probe!=page_end_sentinel)
+        panic("cross-page user copy preflight allowed a partial write");
+
+    thread_create("user-ipc-server",user_server,NULL);
+    kprintf("[test] PASS: generation handles, attenuated rights and descendant revocation\n");
+    kprintf("[test] PASS: CPL3 task prepared with RX code, RW/NX stack and user IPC buffer\n");
     timer_start();
 
     /* These loops never yield: timer preemption must progress both address spaces. */
-    while (timer_ticks() < TIMER_TEST_TICKS || !demo_done || sched_user_exit_count()!=1)
+    while (timer_ticks() < TIMER_TEST_TICKS || !demo_done || !user_server_done || sched_user_exit_count()!=1)
         cpu_relax();
 
     stop_workers = 1;
@@ -240,6 +346,8 @@ void kmain(u64 mbi) {
     sched_reap_dead();
     if (vm_space_current() != NULL)
         panic("scheduler did not return to the kernel CR3");
+    if (thread_cap_table(user_thread) != NULL)
+        panic("terminated user thread retained its capability table");
     if (!cpu_tables_selftest())
         panic("TSS RSP0 did not follow scheduler-selected kernel stack");
     kprintf("[test] PASS: TSS RSP0 tracks the running thread stack\n");
@@ -260,8 +368,10 @@ void kmain(u64 mbi) {
         workers_done != 2 || domain_workers_done != 2 ||
         domain_progress[0] == 0 || domain_progress[1] == 0 ||
         vm_space_switch_count() == 0 || sched_user_exit_count()!=1 || sched_user_last_status()!=0x55 ||
+        sched_user_denied_count()!=1 || user_server_label!=0xcafe ||
+        user_server_payload!=0x1122334455667788ULL ||
         ep_request.receives != 4 || ep_reply.receives != 4)
-        panic("M4 scheduler/APIC/VM-domain/IPC integration test failed");
+        panic("M6 scheduler/APIC/VM-domain/capability/IPC integration test failed");
 
     /* B's final leaf is unmapped and its empty tables are pruned. A retains a
        leaf so destroy() must recursively release its private subtree. */
@@ -273,6 +383,9 @@ void kmain(u64 mbi) {
                           VM_USER, &pa_cleanup) || !pa_cleanup)
         panic("cannot create destroy-path cleanup page");
 
+    if (!vm_copy_from_user(user_space,&copy_probe,user_message_va,sizeof(copy_probe)) ||
+        copy_probe.label!=0xcaff || copy_probe.w[0]!=(0x1122334455667788ULL ^ 0xffffffffffffffffULL))
+        panic("user IPC reply copyout did not reach user memory");
     if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b) || !vm_space_destroy(user_space))
         panic("address-space destruction refused a quiescent process");
     /* Four pre-baseline thread stacks plus the two page-table pages for the
@@ -284,7 +397,10 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: unmap prunes empty tables and destroy reclaims private trees\n");
     kprintf("[test] PASS: dead-thread guarded stacks and address-space pages reclaimed\n");
 
-    kprintf("[test] PASS: Ring 3 IRETQ entry, DPL3 int 0x80 exit, status=%lx\n",sched_user_last_status());
-    kprintf("ALL M5 KERNEL SELF-TESTS PASSED\n");
+    if (!cap_table_destroy(kernel_caps)) panic("cannot destroy kernel test capability table");
+    kprintf("[test] PASS: user IPC send/receive round trip, receive-right denial and copyin/copyout\n");
+    kprintf("[test] PASS: capability table and address-space reclamation\n");
+    kprintf("[test] PASS: Ring 3 IPC roundtrip and exit status=%lx, denied syscalls=%lu\n",sched_user_last_status(),sched_user_denied_count());
+    kprintf("ALL M6 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

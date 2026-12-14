@@ -1,11 +1,7 @@
-# QEMU BIOS test loader
+# QEMU test boot harness
 
-This directory contains a **test-only** 512-byte BIOS sector used by `make test` and `make run`.
+The local test path uses a tiny 512-byte BIOS sector only as a QEMU harness. It creates a test Multiboot2 information block and transfers control to the kernel's normal `_start` entry point. This is not a replacement for GRUB and does not verify GRUB or UEFI boot.
 
-It loads the flat kernel image written after LBA 0, enables A20, enters 32-bit protected mode, copies the payload to 1 MiB, creates a minimal Multiboot2 information block with one usable-memory range and jumps to the kernel's real `_start` entry point.
+`make test` boots the same kernel three times: xAPIC, x2APIC, and APIC-disabled legacy PIC/PIT. M6 exercises the previous paging, scheduler, address-space, interrupt and kernel IPC paths, then executes a CPL3 smoke program. That program checks denied endpoint rights, sends a message to a kernel endpoint server, receives the reply with a separate capability, validates the user-buffer copyin/copyout path, and exits through the dedicated DPL3 syscall vector 0xF0.
 
-The production kernel still expects a Multiboot2-compliant bootloader such as GRUB. The test loader does not implement a general disk/filesystem loader, does not parse a real firmware memory map and is not intended for installation or real hardware.
-
-M5 tests run after the normal kernel Multiboot2 hand-off and long-mode entry. `make test` boots the same disk three times: xAPIC, x2APIC, and APIC-disabled legacy PIC/PIT. Each run exercises private CR3 address spaces, shared supervisor mappings, per-thread guarded kernel stacks, timer-driven address-space switching, page-table reclamation, interrupt-safe local VM mutation, and the existing interrupt/scheduler/IPC tests.
-
-M5 additionally executes a small CPL3 machine-code smoke task. It verifies IRETQ entry, a DPL3 int 0x80 exit syscall, and post-exit address-space reclamation. It does not load ELF applications or provide a safe general-purpose untrusted-process boundary.
+The test confirms capability handle generation, attenuated rights, parent revocation, table capacity, stale-handle rejection, and resource reclamation. It is still a kernel bring-up test: no general ELF loader, per-process fault recovery, memory/IRQ capabilities, production syscall fast path, SMP support, or real-hardware validation is included.

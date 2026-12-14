@@ -1,4 +1,4 @@
-# ukern architecture notes — M5
+# ukern architecture notes — M6
 
 ## 1. Boot and shared kernel map
 
@@ -35,6 +35,7 @@ Assigned vectors:
 - 0x30: software reschedule.
 - 0x31: Local APIC periodic timer.
 - 0x50–0xef: external interrupt vectors.
+- 0xf0: DPL3 user syscall gate.
 - 0xff: Local APIC spurious vector.
 
 M4 retains all M3 ACPI/APIC handling. External device inputs remain masked by default; a handler must be registered before an IOAPIC route may be unmasked.
@@ -97,7 +98,7 @@ The scheduler remains single-core and uses a fixed registry of 32 threads. There
 
 IPC remains synchronous, zero-buffer rendezvous with FIFO sender/receiver wait queues. Queue mutation uses irq-save/restore protection. The M4 test retains four request/reply exchanges while the APIC timer preempts normal and address-space workers.
 
-Capabilities, timeouts, cancellation, priority inheritance and cross-core synchronization are not implemented.
+M6 adds typed endpoint capabilities for user-mode send/receive. Capability transfer as IPC metadata, timeouts, cancellation, priority inheritance and cross-core synchronization are not implemented.
 
 ## 9. Physical and virtual memory
 
@@ -127,19 +128,21 @@ The suite covers:
 - Timer-driven switching between two address-space workers, plus CR3 switch count.
 - Live-thread address-space destroy rejection, empty page-table pruning, recursive space teardown, stack reclamation and PMM free-page accounting.
 - Four synchronous IPC request/reply transactions.
+- CPL3 task entry and exit, endpoint capability generation/attenuation/revocation, and table/slot capacity rejection.
+- Capability-denied user receive, permitted user send, separate-capability receive, cross-page user-copy preflight and user message copyout.
 
-The QEMU test passes only when each profile prints `ALL M5 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+The current QEMU test passes only when each profile prints `ALL M6 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
 
 ## 11. Security and implementation limits
 
-M4 initially verified distinct CR3 roots with CPL0 workers. M5 adds a real CPL3 smoke task and one exit syscall, but this still does not constitute a safe general-purpose process boundary: there is no ELF loader, validated user-pointer copying, per-process fault recovery, or capability-controlled IPC.
+M4 initially verified distinct CR3 roots with CPL0 workers. M5 added a real CPL3 smoke task; M6 adds typed endpoint capabilities and a user-to-server IPC round trip. This still is not a safe general-purpose process boundary: there is no ELF loader, per-process fault recovery, or complete object-lifetime and device-capability model.
 
 The kernel page-table root still carries the broad 1 GiB identity mapping; the implementation is single-core; PCID and SMP TLB shootdown are not implemented. Address-space and stack pools are fixed-size. GRUB ISO boot is not tested in the current Termux environment.
 
 
 ## M5: CPL3 execution
 
-The scheduler enters user mode using CS=0x23 and SS=0x1b. User code and stack occupy distinct user pages (RX and RW/NX). IDT vector 0x80 is DPL3 (0xee); the handler verifies saved CS RPL=3. The only syscall is exit: RAX=1, RDI=status. It marks the task dead and schedules a kernel context before reclaiming its address space. Limitations: no SYSCALL/SYSRET fast path, ELF64 loader, demand paging, copyin/copyout, user exception recovery, SMP or TLB shootdown. The test payload is a fixed position-independent machine-code smoke test.
+The scheduler enters user mode using CS=0x23 and SS=0x1b. User code and stack occupy distinct user pages (RX and RW/NX). The initial M5 user-mode smoke path used a DPL3 software-interrupt gate for `exit`. M6 replaces that early gate with dedicated vector `0xF0` and adds capability-checked endpoint send/receive. The scheduler still uses IRETQ frames and TSS.RSP0; there is no SYSCALL/SYSRET fast path, ELF64 loader, demand paging, or per-process user exception recovery.
 
 
 ## M5 verified user-mode path
@@ -148,17 +151,52 @@ The scheduler constructs an IRETQ frame with user CS=0x23 and SS=0x1b. Before
 creating a user thread it verifies that the entry page is user-accessible and
 executable, and that the stack top resolves to a user-writable, non-executable
 page. TSS.RSP0 is set to the thread's guarded kernel stack before the return to
-CPL3. IDT vector 0x80 has DPL3 (type/attributes 0xee); all other external device
-interrupt gates remain DPL0. The dispatcher handles 0x80 before the generic
-external-vector range and checks saved CS.RPL=3.
+CPL3. IDT vector 0xF0 has DPL3 (type/attributes 0xee) and is reserved outside the
+external device vector interval 0x50..0xEF. All external device interrupt
+gates remain DPL0. The dispatcher checks saved CS.RPL=3 before syscall dispatch.
 
-The current syscall ABI is intentionally tiny: RAX=1 means exit and RDI carries
-the status. The syscall marks the current thread dead and returns through the
-normal scheduler, never back to the terminated user instruction stream. Stack
-reclamation is deferred until execution has moved to another kernel stack; the
-address space is destroyed only after the thread reference is gone. QEMU tests
-run this path in xAPIC, x2APIC and legacy PIC/PIT profiles.
+The initial M5 ABI had only `exit` (RAX=1, RDI=status). M6 extends it with
+`endpoint_send` (RAX=2) and `endpoint_recv` (RAX=3). A send/receive may block; the
+trap frame remains on the thread kernel stack and the thread resumes through the
+normal scheduler. Exit marks the thread dead and never returns to the terminated
+user stream. Stack reclamation is deferred until execution has moved to another
+kernel stack; the address space is destroyed only after the thread reference is
+gone. QEMU tests cover xAPIC, x2APIC and legacy PIC/PIT profiles.
 
-This is not a complete user process ABI. There is no ELF loader, syscall fast
-path, validated user-pointer copying, per-process exception recovery, capability
-model, or SMP TLB shootdown. A malformed user program can still panic the kernel.
+This is not a complete user process ABI. There is no ELF loader, syscall fast path, per-process exception recovery, or
+SMP TLB shootdown. M6 user buffers are range- and permission-checked by copyin/
+copyout helpers, but a malformed user program can still panic the kernel.
+
+## M6: capability-checked user IPC
+
+### Capability representation
+
+A capability table has 16 slots and the kernel has a fixed pool of 32 tables. Each handle encodes `(generation << 32) | slot`. A slot stores its object pointer, object type, rights, generation, and optional parent table/slot/generation. Generation increments on revoke and table destruction; a stale handle cannot resolve after reuse.
+
+The implemented object type is `CAP_TYPE_ENDPOINT`. Rights are `SEND`, `RECV`, and `GRANT`. `cap_derive` requires `GRANT` on the source and rejects any requested right not present in the source. A derived slot records its direct parent. Lookup recursively validates the full ancestor chain, object identity, and rights attenuation. Revocation is therefore transitive at lookup time without eagerly scanning all tables. The implementation bounds ancestry traversal to 16 levels; longer or cyclic chains fail closed.
+
+Capability tables are attached to user threads and destroyed during deferred thread reaping, after the thread is no longer current. Endpoint objects remain kernel-owned; capability revocation does not free the endpoint object itself.
+
+### User syscall ABI
+
+Vector `0xF0` is dedicated to syscalls and is outside the external device vector interval `0x50..0xEF`. The IDT gate is DPL3. The syscall dispatcher requires the saved CS RPL to be 3.
+
+- `RAX=1`: exit; `RDI` is the status.
+- `RAX=2`: endpoint send; `RDI` is a generation-bearing capability handle and `RSI` points to a user `msg_t`.
+- `RAX=3`: endpoint receive; same argument convention, with the message copied out to the user buffer.
+
+Denied capability lookup returns `-13`; invalid user memory returns `-14`; unknown syscall numbers return `-38`. A send or receive may block using the existing scheduler and zero-buffer rendezvous queue. The trap frame remains on the blocked thread's guarded kernel stack and resumes when that thread is scheduled again.
+
+### User-memory copy rules
+
+`vm_copy_from_user` and `vm_copy_to_user` validate the entire address interval against the configured user VA region, translate each covered page using the target address-space root, require effective U/S permission, and require W permission for copyout. Copies are split at page boundaries and reject physical addresses outside the current 1 GiB identity-mapped physical window. The implementation uses a local interrupt-disabled critical section; this is not an SMP-safe VM locking scheme.
+
+### QEMU verification
+
+The M6 user smoke task first attempts receive using a SEND-only endpoint capability and must receive `-EACCES`. It then sends a request to a kernel endpoint server. The server validates the request and sends a transformed reply. The user task receives that reply using a separate RECV-only capability, then exits with status `0x55`. The test verifies the reply was copied into user memory, the denied-call counter incremented once, the server observed the expected request, the capability lineage/revocation checks passed, and the user address space and CSpace are reclaimed.
+
+The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M6 KERNEL SELF-TESTS PASSED`.
+
+### M6 limits
+
+Only endpoint capabilities are implemented; memory and IRQ capability types are not. Capability transfer is kernel-provisioned rather than carried as IPC metadata. No endpoint close/cancellation/timeout exists. The CSpace is per-thread rather than shared by a process group. ELF loading, syscall fast entry, validated user fault recovery, SMP locks, and TLB shootdown remain future work. A faulting user program can still panic the kernel, so M6 is not a production security boundary.

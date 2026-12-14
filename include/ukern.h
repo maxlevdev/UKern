@@ -103,6 +103,7 @@ bool vm_nx_enabled(void);
 
 /* M4: isolated user address-space roots with a shared supervisor kernel map. */
 typedef struct vm_space vm_space_t;
+typedef struct cap_table cap_table_t;
 #define VM_USER_BASE  0x0000008000000000ULL /* PML4 slot 1: 512 GiB */
 #define VM_USER_LIMIT 0x0000010000000000ULL /* end of the private 512 GiB slot */
 bool vm_space_create(vm_space_t **out);
@@ -116,6 +117,8 @@ bool vm_space_protect(vm_space_t *space, u64 va, u64 flags);
 bool vm_space_translate(const vm_space_t *space, u64 va,
                         u64 *pa_out, u64 *flags_out);
 bool vm_space_destroy(vm_space_t *space); /* reclaims user leaves and page tables */
+bool vm_copy_from_user(const vm_space_t *space, void *dst, u64 src, usize n);
+bool vm_copy_to_user(const vm_space_t *space, u64 dst, const void *src, usize n);
 bool vm_kernel_stack_alloc(u64 *pa_out, u64 *va_out);
 bool vm_kernel_stack_free(u64 pa, u64 va); /* caller must no longer execute on it */
 
@@ -182,6 +185,7 @@ typedef struct thread {
     u64 stack_pa;               /* physical backing page */
     u64 stack_va;               /* guarded virtual kernel stack page */
     vm_space_t *space;           /* NULL for the kernel address space */
+    cap_table_t *caps;           /* per-thread capability table; user tasks only */
 } thread_t;
 
 void sched_init(void);
@@ -192,6 +196,8 @@ thread_t *thread_create_user(const char *name, vm_space_t *space, u64 entry, u64
 trapframe_t *sched_user_syscall(trapframe_t *frame);
 u64 sched_user_exit_count(void);
 u64 sched_user_last_status(void);
+u64 sched_user_denied_count(void);
+cap_table_t *thread_cap_table(thread_t *thread);
 u32 sched_space_references(const vm_space_t *space);
 u32 sched_live_non_kernel_threads(void);
 void sched_reap_dead(void);
@@ -218,6 +224,22 @@ void ipc_send(endpoint_t *ep, const msg_t *m);
 void ipc_recv(endpoint_t *ep, msg_t *m);
 bool ipc_try_send(endpoint_t *ep, const msg_t *m);
 bool ipc_try_recv(endpoint_t *ep, msg_t *m);
+
+/* ---- capability tables: typed, rights-attenuated, revocable handles ---- */
+typedef enum { CAP_TYPE_NONE = 0, CAP_TYPE_ENDPOINT = 1 } cap_type_t;
+#define CAP_RIGHT_SEND  (1U << 0)
+#define CAP_RIGHT_RECV  (1U << 1)
+#define CAP_RIGHT_GRANT (1U << 2)
+bool cap_table_create(cap_table_t **out);
+bool cap_table_destroy(cap_table_t *table);
+bool cap_install(cap_table_t *table, cap_type_t type, void *object,
+                 u32 rights, u64 *handle_out);
+bool cap_derive(cap_table_t *source, u64 source_handle,
+                cap_table_t *destination, u32 rights, u64 *handle_out);
+bool cap_revoke(cap_table_t *table, u64 handle);
+bool cap_lookup(cap_table_t *table, u64 handle, cap_type_t type,
+                u32 required_rights, void **object_out);
+u32 cap_live_count(const cap_table_t *table);
 
 /* ---- self tests / platform ---- */
 void kernel_selftest(void);

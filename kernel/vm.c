@@ -534,6 +534,66 @@ bool vm_space_translate(const vm_space_t *space, u64 va,
     return result;
 }
 
+static bool vm_user_copy(const vm_space_t *space, u64 user_va,
+                         void *kernel_buffer, usize length, bool to_user) {
+    if ((!kernel_buffer && length) || !vm_space_valid(space)) return false;
+    if (!length) return true;
+    if (user_va < VM_USER_BASE || user_va >= VM_USER_LIMIT ||
+        length > (usize)(VM_USER_LIMIT - user_va)) return false;
+
+    u64 irq_state = irq_save();
+
+    /* Preflight every page before copying any byte. This avoids partial
+       copyout when a later page is unmapped or lacks the required rights. */
+    usize checked = 0;
+    while (checked < length) {
+        u64 va = user_va + checked;
+        u64 pa = 0, permissions = 0;
+        if (!translate_from_root(space_root(space), va, &pa, &permissions) ||
+            !(permissions & VM_USER) || (to_user && !(permissions & VM_WRITE)) ||
+            pa >= (1ULL << 30)) {
+            irq_restore(irq_state);
+            return false;
+        }
+        usize chunk = (usize)(PAGE_SIZE - (va & (PAGE_SIZE - 1)));
+        if (chunk > length - checked) chunk = length - checked;
+        if (pa + chunk > (1ULL << 30)) {
+            irq_restore(irq_state);
+            return false;
+        }
+        checked += chunk;
+    }
+
+    usize copied = 0;
+    while (copied < length) {
+        u64 va = user_va + copied;
+        u64 pa = 0;
+        if (!translate_from_root(space_root(space), va, &pa, NULL)) {
+            /* IRQ exclusion keeps this address space stable on this CPU. */
+            irq_restore(irq_state);
+            return false;
+        }
+        usize chunk = (usize)(PAGE_SIZE - (va & (PAGE_SIZE - 1)));
+        if (chunk > length - copied) chunk = length - copied;
+        if (to_user)
+            memcpy((void *)pa, (const u8 *)kernel_buffer + copied, chunk);
+        else
+            memcpy((u8 *)kernel_buffer + copied, (const void *)pa, chunk);
+        copied += chunk;
+    }
+
+    irq_restore(irq_state);
+    return true;
+}
+
+bool vm_copy_from_user(const vm_space_t *space, void *dst, u64 src, usize n) {
+    return vm_user_copy(space, src, dst, n, false);
+}
+
+bool vm_copy_to_user(const vm_space_t *space, u64 dst, const void *src, usize n) {
+    return vm_user_copy(space, dst, (void *)src, n, true);
+}
+
 static bool vm_space_map_new_unlocked(vm_space_t *space, u64 va, u64 flags, u64 *pa_out) {
     if (pa_out) *pa_out = 0;
     if (!vm_space_valid(space) || !user_va_valid(va) ||
