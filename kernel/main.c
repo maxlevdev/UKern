@@ -1,6 +1,7 @@
 #include "ukern.h"
 
 #define TIMER_TEST_TICKS 40
+extern const u8 user_test_blob_start[], user_test_blob_end[];
 
 static endpoint_t ep_request = ENDPOINT_INIT;
 static endpoint_t ep_reply = ENDPOINT_INIT;
@@ -76,7 +77,7 @@ static void cpu_bound_worker(void *arg) {
 
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M4\n");
+    kprintf("\nukern x86_64 microkernel / milestone M5\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
@@ -214,14 +215,19 @@ void kmain(u64 mbi) {
                            &domain_args[0], space_a);
     thread_create_in_space("address-space-B", address_space_worker,
                            &domain_args[1], space_b);
-    if (vm_space_destroy(space_a) || vm_space_destroy(space_b))
-        panic("address space destroyed while live threads still reference it");
+    if (vm_space_destroy(space_a) || vm_space_destroy(space_b)) panic("address space destroyed while live threads still reference it");
     kprintf("[test] PASS: address-space destroy rejects live thread references\n");
-
+    vm_space_t *user_space=NULL; if (!vm_space_create(&user_space)) panic("cannot create CPL3 test space");
+    const u64 user_code_va=VM_USER_BASE+0x01000000ULL, user_stack_va=VM_USER_BASE+0x01002000ULL;
+    u64 code_pa=0, stack_pa=0; usize blob=(usize)(user_test_blob_end-user_test_blob_start);
+    if (!blob || blob>PAGE_SIZE || !vm_space_map_new(user_space,user_code_va,VM_USER|VM_EXEC,&code_pa) || !vm_space_map_new(user_space,user_stack_va,VM_USER|VM_WRITE,&stack_pa)) panic("cannot map CPL3 code/stack");
+    memcpy((void *)code_pa,user_test_blob_start,blob);
+    if (!thread_create_user("ring3-smoke",user_space,user_code_va,user_stack_va+PAGE_SIZE-16)) panic("cannot create CPL3 thread");
+    kprintf("[test] PASS: CPL3 task prepared with RX code and RW/NX stack\n");
     timer_start();
 
     /* These loops never yield: timer preemption must progress both address spaces. */
-    while (timer_ticks() < TIMER_TEST_TICKS || !demo_done)
+    while (timer_ticks() < TIMER_TEST_TICKS || !demo_done || sched_user_exit_count()!=1)
         cpu_relax();
 
     stop_workers = 1;
@@ -253,7 +259,7 @@ void kmain(u64 mbi) {
         worker_counts[0] == 0 || worker_counts[1] == 0 ||
         workers_done != 2 || domain_workers_done != 2 ||
         domain_progress[0] == 0 || domain_progress[1] == 0 ||
-        vm_space_switch_count() == 0 ||
+        vm_space_switch_count() == 0 || sched_user_exit_count()!=1 || sched_user_last_status()!=0x55 ||
         ep_request.receives != 4 || ep_reply.receives != 4)
         panic("M4 scheduler/APIC/VM-domain/IPC integration test failed");
 
@@ -267,7 +273,7 @@ void kmain(u64 mbi) {
                           VM_USER, &pa_cleanup) || !pa_cleanup)
         panic("cannot create destroy-path cleanup page");
 
-    if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b))
+    if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b) || !vm_space_destroy(user_space))
         panic("address-space destruction refused a quiescent process");
     /* Four pre-baseline thread stacks plus the two page-table pages for the
        guarded-stack arena are reclaimed here. All post-baseline allocations
@@ -278,6 +284,7 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: unmap prunes empty tables and destroy reclaims private trees\n");
     kprintf("[test] PASS: dead-thread guarded stacks and address-space pages reclaimed\n");
 
-    kprintf("ALL M4 KERNEL SELF-TESTS PASSED\n");
+    kprintf("[test] PASS: Ring 3 IRETQ entry, DPL3 int 0x80 exit, status=%lx\n",sched_user_last_status());
+    kprintf("ALL M5 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

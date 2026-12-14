@@ -1,4 +1,4 @@
-# ukern architecture notes — M4
+# ukern architecture notes — M5
 
 ## 1. Boot and shared kernel map
 
@@ -128,10 +128,37 @@ The suite covers:
 - Live-thread address-space destroy rejection, empty page-table pruning, recursive space teardown, stack reclamation and PMM free-page accounting.
 - Four synchronous IPC request/reply transactions.
 
-The QEMU test passes only when each profile prints `ALL M4 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+The QEMU test passes only when each profile prints `ALL M5 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
 
 ## 11. Security and implementation limits
 
-The M4 spaces are distinct hardware page-table roots, but the test workers still execute at CPL0. Ring 0 can access user pages, so this is not yet a security boundary against untrusted code. A genuine process boundary requires CPL3 entry, syscall entry/exit, privilege validation, a user ELF loader and controlled IPC. Those are M5.
+M4 initially verified distinct CR3 roots with CPL0 workers. M5 adds a real CPL3 smoke task and one exit syscall, but this still does not constitute a safe general-purpose process boundary: there is no ELF loader, validated user-pointer copying, per-process fault recovery, or capability-controlled IPC.
 
 The kernel page-table root still carries the broad 1 GiB identity mapping; the implementation is single-core; PCID and SMP TLB shootdown are not implemented. Address-space and stack pools are fixed-size. GRUB ISO boot is not tested in the current Termux environment.
+
+
+## M5: CPL3 execution
+
+The scheduler enters user mode using CS=0x23 and SS=0x1b. User code and stack occupy distinct user pages (RX and RW/NX). IDT vector 0x80 is DPL3 (0xee); the handler verifies saved CS RPL=3. The only syscall is exit: RAX=1, RDI=status. It marks the task dead and schedules a kernel context before reclaiming its address space. Limitations: no SYSCALL/SYSRET fast path, ELF64 loader, demand paging, copyin/copyout, user exception recovery, SMP or TLB shootdown. The test payload is a fixed position-independent machine-code smoke test.
+
+
+## M5 verified user-mode path
+
+The scheduler constructs an IRETQ frame with user CS=0x23 and SS=0x1b. Before
+creating a user thread it verifies that the entry page is user-accessible and
+executable, and that the stack top resolves to a user-writable, non-executable
+page. TSS.RSP0 is set to the thread's guarded kernel stack before the return to
+CPL3. IDT vector 0x80 has DPL3 (type/attributes 0xee); all other external device
+interrupt gates remain DPL0. The dispatcher handles 0x80 before the generic
+external-vector range and checks saved CS.RPL=3.
+
+The current syscall ABI is intentionally tiny: RAX=1 means exit and RDI carries
+the status. The syscall marks the current thread dead and returns through the
+normal scheduler, never back to the terminated user instruction stream. Stack
+reclamation is deferred until execution has moved to another kernel stack; the
+address space is destroyed only after the thread reference is gone. QEMU tests
+run this path in xAPIC, x2APIC and legacy PIC/PIT profiles.
+
+This is not a complete user process ABI. There is no ELF loader, syscall fast
+path, validated user-pointer copying, per-process exception recovery, capability
+model, or SMP TLB shootdown. A malformed user program can still panic the kernel.

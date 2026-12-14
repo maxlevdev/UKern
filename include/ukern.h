@@ -188,6 +188,10 @@ void sched_init(void);
 thread_t *thread_create(const char *name, void (*fn)(void *), void *arg);
 thread_t *thread_create_in_space(const char *name, void (*fn)(void *),
                                  void *arg, vm_space_t *space);
+thread_t *thread_create_user(const char *name, vm_space_t *space, u64 entry, u64 user_stack);
+trapframe_t *sched_user_syscall(trapframe_t *frame);
+u64 sched_user_exit_count(void);
+u64 sched_user_last_status(void);
 u32 sched_space_references(const vm_space_t *space);
 u32 sched_live_non_kernel_threads(void);
 void sched_reap_dead(void);

@@ -111,6 +111,7 @@ void idt_init(void) {
     for (u32 i = 0; i < 160; ++i)
         idt_set_gate(0x50 + i, external_isr_table[i], 0, 0x8e);
 
+    idt_set_gate(0x80, external_isr_table[0x80 - 0x50], 0, 0xee);
     idt_set_gate(255, (u64)isr255, 0, 0x8e); /* APIC spurious vector */
     struct idt_ptr idtr = {
         .limit = (u16)(sizeof(idt) - 1),
@@ -136,7 +137,7 @@ bool cpu_tables_selftest(void) {
            idt[8].ist == 1 && idt[2].ist == 2 &&
            idt[32].attr == 0x8e && idt[48].attr == 0x8e &&
            idt[49].attr == 0x8e && idt[0x50].attr == 0x8e &&
-           idt[0xef].attr == 0x8e && idt[255].attr == 0x8e;
+           idt[0xef].attr == 0x8e && idt[0x80].attr == 0xee && idt[255].attr == 0x8e;
 }
 
 trapframe_t *trap_dispatch(trapframe_t *f) {
@@ -161,6 +162,9 @@ trapframe_t *trap_dispatch(trapframe_t *f) {
         timer_spurious_ack();
         return f; /* APIC spurious vectors are not acknowledged with EOI. */
     }
+
+    if (f->vector == 0x80)
+        return sched_user_syscall(f);
 
     if (f->vector >= 0x50 && f->vector <= 0xef) {
         irq_dispatch((u8)f->vector);

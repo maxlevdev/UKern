@@ -11,6 +11,7 @@ static thread_t *cur;
 static u64 context_switches;
 static u64 preempt_switches;
 static thread_t *reap_pending;
+static u64 user_exit_count, user_last_status;
 
 thread_t *current(void) {
     return cur;
@@ -33,7 +34,7 @@ void sched_init(void) {
     thread_count = 1;
     context_switches = 0;
     preempt_switches = 0;
-    reap_pending = NULL;
+    reap_pending = NULL; user_exit_count = 0; user_last_status = 0;
     if (!vm_space_switch(NULL))
         panic("cannot activate kernel address space during scheduler init");
 
@@ -228,6 +229,78 @@ thread_t *thread_create_in_space(const char *name, void (*fn)(void *),
     irq_restore(flags);
     return t;
 }
+
+thread_t *thread_create_user(const char *name, vm_space_t *space,
+                             u64 entry, u64 user_stack) {
+    u64 entry_flags = 0, stack_flags = 0;
+    if (!cur || !name || !space || !vm_space_valid(space) ||
+        entry < VM_USER_BASE || entry >= VM_USER_LIMIT ||
+        user_stack <= VM_USER_BASE || user_stack > VM_USER_LIMIT ||
+        (user_stack & 0xf) ||
+        !vm_space_translate(space, entry, NULL, &entry_flags) ||
+        !(entry_flags & VM_USER) || !(entry_flags & VM_EXEC) ||
+        !vm_space_translate(space, user_stack - 1, NULL, &stack_flags) ||
+        !(stack_flags & VM_USER) || !(stack_flags & VM_WRITE) ||
+        (stack_flags & VM_EXEC))
+        return NULL;
+
+    u64 flags = irq_save();
+    if (thread_count >= MAX_THREADS) {
+        irq_restore(flags);
+        return NULL;
+    }
+
+    u64 stack_pa = 0, stack_va = 0;
+    if (!vm_kernel_stack_alloc(&stack_pa, &stack_va)) {
+        irq_restore(flags);
+        return NULL;
+    }
+
+    thread_t *t = &threads[thread_count];
+    memset(t, 0, sizeof(*t));
+    t->id = thread_count++;
+    t->name = name;
+    t->stack_pa = stack_pa;
+    t->stack_va = stack_va;
+    t->space = space;
+    t->state = T_READY;
+
+    u64 *sp = (u64 *)(stack_va + PAGE_SIZE);
+    *--sp = 0x1b;                 /* user SS (GDT user data | RPL3) */
+    *--sp = user_stack;
+    *--sp = 0x202;                /* IF, reserved bit */
+    *--sp = 0x23;                 /* user CS (GDT user code | RPL3) */
+    *--sp = entry;
+    *--sp = 0;                    /* synthetic error code */
+    *--sp = RESCHEDULE_VECTOR;
+    for (u32 i = 0; i < 15; ++i) *--sp = 0;
+    t->frame = (trapframe_t *)sp;
+    t->next_all = cur->next_all;
+    cur->next_all = t;
+
+    if (t->frame->rip != entry || t->frame->cs != 0x23 ||
+        t->frame->ss != 0x1b || t->frame->rsp != user_stack)
+        panic("invalid initial CPL3 frame for thread %u", t->id);
+
+    kprintf("sched: created CPL3 thread %u (%s), entry=%lx rsp=%lx\n",
+            t->id, name, entry, user_stack);
+    irq_restore(flags);
+    return t;
+}
+
+trapframe_t *sched_user_syscall(trapframe_t *frame) {
+    if (!frame || (frame->cs & 3) != 3 || !cur || cur->state != T_RUNNING)
+        panic("invalid user syscall origin");
+    if (frame->rax != 1)
+        panic("unsupported user syscall %lu", frame->rax);
+    user_last_status = frame->rdi;
+    ++user_exit_count;
+    cur->state = T_DEAD;
+    return schedule_from_frame(frame, false);
+}
+
+u64 sched_user_exit_count(void) { return user_exit_count; }
+u64 sched_user_last_status(void) { return user_last_status; }
 
 thread_t *thread_create(const char *name, void (*fn)(void *), void *arg) {
     return thread_create_in_space(name, fn, arg, NULL);
