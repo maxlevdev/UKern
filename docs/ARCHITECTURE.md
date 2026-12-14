@@ -1,148 +1,137 @@
-# ukern architecture notes — M3
+# ukern architecture notes — M4
 
-## 1. Boot and CPU mode
+## 1. Boot and shared kernel map
 
-The production entry point follows Multiboot2:
-- EAX carries the Multiboot2 boot magic and EBX points to the information block.
-- The 32-bit entry preserves both values, clears BSS, and checks long-mode support.
-- Bootstrap paging maps the first 1 GiB through PML4 → PDPT → PD using 512 2 MiB leaves.
-- The entry enables CR4.PAE, EFER.LME, EFER.NXE when supported, CR0.PG and CR0.WP, then far-jumps to 64-bit code.
+The production entry point follows Multiboot2. The 32-bit entry preserves the Multiboot2 magic and information pointer, clears BSS, checks long-mode support, builds a four-level root, enables PAE/LME/NXE when available, then enters long mode.
 
-The initial identity map is intentionally temporary. It is not the final kernel virtual-memory layout.
+Bootstrap paging identity-maps the first 1 GiB using 2 MiB leaves. M4 retains this map as a shared supervisor-only kernel mapping. The physical allocator also tracks at most 1 GiB. Removing the bootstrap identity map and building a higher-half direct map are future work.
 
-## 2. GDT, TSS and IST
+`vm_init()` records the kernel CR3 and PML4 root. Every address-space root is a copy of this root, except PML4 slot 1, which is reserved for that address space's private user mapping subtree. The existing APIC, IOAPIC, kernel image, kernel stacks, and bootstrap identity mappings remain supervisor mappings shared through the lower-level page-table branches.
 
-The active GDT preserves the selector layout:
+## 2. GDT, TSS, IST and guarded kernel stacks
+
+The GDT selectors remain:
 - 0x08 kernel code
 - 0x10 kernel data
 - 0x18 user data
 - 0x20 user code
-- 0x28 64-bit TSS descriptor (two GDT slots)
+- 0x28 64-bit TSS descriptor
 
-The TSS is loaded with ltr 0x28. Its RSP0 field starts at the boot stack and is updated by the scheduler to the selected thread's kernel stack top. This prepares the stack pointer needed for a future ring-3 to ring-0 transition; ring 3 itself is not implemented.
+The TSS is loaded with `ltr 0x28`. The scheduler changes RSP0 to the selected thread's kernel-stack top before returning the interrupt frame. IST1 is reserved for Double Fault and IST2 for NMI.
 
-Two dedicated interrupt stacks are installed:
-- IST1: Double Fault (#DF), independent of the current thread stack.
-- IST2: NMI.
+Each normal thread receives one physical stack page mapped in a shared supervisor virtual stack arena. The arena uses three-page slots: an unmapped lower guard page, one RW/NX stack page, and an unmapped upper guard page. The first stack page is mapped at `0x40001000`; subsequent slots are separated by three pages. The physical backing page is tracked separately from its virtual address.
 
-The tests inspect the TSS selector, RSP0, IST pointers, I/O-map limit and IDT gate assignments. They do not deliberately trigger a fatal Double Fault or NMI.
+When a thread becomes DEAD, its stack is not freed while executing on it. The scheduler switches to another thread first, then reclaims the old stack at a subsequent trap. At the end of the integration test, the kernel reaps all dead non-current stacks and checks physical-page accounting.
+
+This implementation has 32 fixed stack slots. NX is required for the guarded stack allocator in M4; a CPU without NX cannot use this path yet.
 
 ## 3. Long-mode interrupt frame and vectors
 
-The normalized ISR frame contains:
-
-    r15 ... r8
-    rdi rsi rbp rbx rdx rcx rax
-    vector
-    error_code
-    rip
-    cs
-    rflags
-    rsp
-    ss
-
-The final RSP/SS pair is part of the 64-bit IRETQ frame. The common ISR saves all general-purpose registers, aligns the temporary C call stack, and calls trap_dispatch. The dispatcher returns the frame to restore; assembly restores it and executes iretq.
+The normalized ISR frame contains all general registers plus vector, error code, RIP, CS, RFLAGS, RSP and SS. The common stub calls `trap_dispatch`, restores the selected frame and returns with `iretq`.
 
 Assigned vectors:
 - 0–31: architectural CPU exceptions.
-- 0x20–0x2f: legacy 8259 PIC vectors, retained for fallback.
-- 0x30: kernel software reschedule (yield/block/exit).
+- 0x20–0x2f: legacy PIC vectors.
+- 0x30: software reschedule.
 - 0x31: Local APIC periodic timer.
-- 0x50–0xef: external device interrupt vectors, each with a dedicated normalized ISR stub.
+- 0x50–0xef: external interrupt vectors.
 - 0xff: Local APIC spurious vector.
 
-The spurious-vector handler returns without writing the APIC EOI register, as required for a spurious interrupt. A software interrupt at vector 255 validates the IDT/dispatch path but is not a hardware-generated APIC spurious event.
+M4 retains all M3 ACPI/APIC handling. External device inputs remain masked by default; a handler must be registered before an IOAPIC route may be unmasked.
 
 ## 4. ACPI platform discovery
 
-The firmware discovery code:
-1. Reads the EBDA segment pointer from the BIOS data area and searches its first KiB on 16-byte boundaries.
-2. Searches the legacy BIOS range 0xe0000–0xfffff if EBDA did not contain the RSDP.
-3. Validates the RSDP v1 checksum and, for revision 2+, the extended checksum and length.
-4. Follows RSDT or XSDT, validates each candidate SDT's length and checksum, then selects the MADT ("APIC") table.
-5. Parses the Local APIC address, IOAPIC entries, ISA interrupt source overrides and 64-bit Local APIC address override.
+Firmware discovery searches the EBDA and legacy BIOS window for the RSDP, validates checksums, follows RSDT/XSDT and selects the MADT. It extracts the Local APIC address, IOAPIC descriptors and ISA interrupt source overrides.
 
-Physical table access is bounded to the first 1 GiB identity map. This implementation does not receive the RSDP through a UEFI configuration table and is not a complete ACPI subsystem.
+Physical table access is bounded to the first 1 GiB identity map. The RSDP is not obtained from UEFI configuration tables. This is a minimal platform discovery implementation, not a full ACPI subsystem.
 
-## 5. Local APIC and IOAPIC
+## 5. Local APIC, IOAPIC and timer
 
-### Local APIC
+The Local APIC driver selects xAPIC MMIO or x2APIC MSR access according to CPUID. In xAPIC mode the Local APIC page and IOAPIC pages are mapped uncached. The timer is calibrated with PIT channel 2 and runs at 100 Hz in tests. If APIC is hidden, the existing 8259 PIC/PIT path is used.
 
-The driver checks CPUID.1:EDX[9] (APIC) and CPUID.1:ECX[21] (x2APIC). If x2APIC is advertised, it enables x2APIC mode and uses the architectural MSR interface (0x800 + register/16). Otherwise it uses xAPIC MMIO.
+IOAPIC redirection entries start masked. Generic GSI routing checks the vector range and handler registry before unmasking. The selector/window pair and redirection high/low writes are protected from local interrupt preemption. Device drivers, MSI/MSI-X and user-server IRQ delivery remain future work.
 
-The xAPIC page is mapped at 0xffff8000fee00000 through a dedicated 4 KiB mapping with PCD and PWT set (uncached device access). The physical address comes from IA32_APIC_BASE, adjusted by the MADT Local APIC address override when present.
+## 6. Address-space layout and ownership
 
-Initialization sets TPR to zero, enables the spurious vector register at vector 0xff, masks local timer/thermal/performance/LINT/error sources until explicitly configured, and clears the error status register. The Local APIC EOI is written for timer interrupts. The legacy PIC is fully masked after APIC timer startup.
+### User virtual range
 
-### IOAPIC
+M4 reserves exactly one PML4 slot for private user mappings:
 
-The ACPI MADT supplies each IOAPIC's MMIO address and GSI base. Each IOAPIC page is mapped uncached. The driver reads its version and redirection count, then masks every redirection entry. The ISA interrupt source override table is used by ioapic_route_isa_irq; generic GSI routing supports vector, polarity, trigger mode, destination APIC ID and initial masked state.
+    VM_USER_BASE  = 0x0000008000000000
+    VM_USER_LIMIT = 0x0000010000000000
 
-M3 configures a masked IRQ1 route to vector 0x51 as a register-level test. The IDT has stubs for vectors 0x50–0xef and a fixed handler registry. A driver registers its handler before it may request an unmasked GSI route; the IOAPIC APIs reject both route-time and mask-operation unmask requests for an unregistered vector. Selector/window accesses and redirection high/low programming are protected from local timer preemption. Dispatch calls the registered handler with interrupts disabled, then issues LAPIC EOI; a level-triggered device handler must clear its device source before returning. No external device line is unmasked in the current self-test. PCI routing, MSI/MSI-X, device drivers, and IRQ-to-user-server delivery are not implemented.
+This is the 512 GiB range covered by PML4 index 1. A mapping request outside this range, not page-aligned, lacking `VM_USER`, or requesting writable+executable permissions is rejected.
 
-## 6. Calibrated APIC timer
+### Root creation and shared mappings
 
-The driver programs the Local APIC timer divider to 16 and starts a masked one-shot measurement with initial count 0xffffffff. PIT channel 2 is configured in mode 0 for approximately 10 ms (1193182 / 100 input clocks). The current APIC count is sampled after PIT channel 2 signals terminal count:
+`vm_space_create()` allocates a root page, copies the kernel PML4, and clears slot 1. Thus each space gets independent lower page tables under slot 1, but keeps the kernel's supervisor entries. This design makes interrupt handlers, kernel text/data, APIC mappings and guarded kernel stacks accessible after CR3 changes while preserving supervisor-only access from CPL3. New supervisor PML4 branches are created in the master kernel root and propagated to every live address-space root; pruning an empty shared branch clears it in all roots before its tables are freed.
 
-    elapsed = 0xffffffff - current_count
-    periodic_initial_count = elapsed * 100 / requested_hz
+The root pool holds 16 spaces. `vm_space_switch(space)` writes the selected root to CR3; `vm_space_switch(NULL)` restores the kernel root. PCID is disabled, so CR3 writes flush non-global TLB entries. A switch counter is maintained for tests.
 
-For the 100 Hz test, the periodic timer uses the measured 10 ms count directly. The timer LVT uses vector 0x31 and periodic mode. Calibration is bounded by a polling limit. If the Local APIC is unavailable or calibration fails, the timer subsystem restores PIC virtual-wire delivery and falls back to the existing 8259/PIT channel-0 path.
+### User page lifecycle
 
-## 7. Preemptive scheduler
+- `vm_space_map_new()` allocates a zeroed physical page, builds missing private page-table levels, and installs a user leaf with requested RW/NX/execute flags.
+- `vm_space_protect()` changes a present user leaf and retains the W^X rule.
+- `vm_space_translate()` walks the specified root without switching CR3. Reported permissions are the effective permissions: writable and user bits are ANDed across all paging levels, while NX is effective if any level has NX set.
+- `vm_space_unmap()` clears the user leaf, invalidates the translation if the space is active, frees its physical page and prunes empty PT/PD/PDPT levels.
+- `vm_space_destroy()` refuses to destroy the active space or a space still referenced by a non-DEAD scheduler thread. It reclaims all remaining user frames, private page tables and the root.
 
-The scheduler uses:
-- A fixed registry of 32 thread descriptors.
-- A circular thread list.
-- READY / RUNNING / BLOCKED / DEAD states.
-- A full saved interrupt frame per thread.
-- Round-robin selection on each timer tick.
-- Software vector 0x30 for voluntary yield, block and thread exit.
+Public VM mapping, protection, unmapping, address-space lifecycle and CR3-switch operations are wrapped in nested-safe irq-save/restore critical sections. This prevents the local preemptive timer from observing a half-mutated page-table tree or an inconsistent `active_space`/CR3 pair. If a page-table walk fails after allocating only part of a hierarchy, empty PT/PD/PDPT levels are pruned before returning. This is local-CPU interrupt exclusion, not an SMP lock.
 
-A thread that never calls yield() is still preempted by the APIC timer. Two such CPU-bound workers run concurrently in QEMU. The kernel remains single-core; interrupt disabling protects scheduler/IPC mutation from local interrupt re-entry, not from another CPU.
+The current allocator tracks page ownership and rejects double frees. M4's QEMU self-test checks that the free-page count returns to the expected baseline after space destruction and stack reaping.
 
-Current limitations: no priorities, no dynamic thread allocation, no per-CPU run queues, no idle thread, no stack reclamation and no SMP locking.
+## 7. Scheduler and address-space switching
+
+Thread descriptors now contain:
+- physical kernel-stack backing page and virtual stack address;
+- an optional `vm_space_t *` owner (`NULL` means the kernel root);
+- the complete saved interrupt frame and normal scheduler state.
+
+Before returning an interrupt frame, the scheduler updates TSS.RSP0 and switches to the next thread's CR3. Two CPU-bound workers remain in the kernel space. Two additional test workers use different address spaces but read the same user virtual address. Their expected 64-bit values are stored in different physical frames; both loops deliberately avoid `yield()`. If CR3 is not switched on timer preemption, one worker observes the other worker's value and panics.
+
+Dead thread stacks are reclaimed only after the scheduler has moved to a different stack. Address spaces count live scheduler references; destroy is rejected until all referencing threads are DEAD.
+
+The scheduler remains single-core and uses a fixed registry of 32 threads. There are no priorities, per-CPU queues, idle task or SMP locks. The VM irq-save critical sections protect only against local interrupt preemption; they do not provide cross-core mutual exclusion.
 
 ## 8. IPC under preemption
 
-Each endpoint owns FIFO sender and receiver queues. Messages are transferred directly between blocked thread slots with no endpoint buffer. Sender/receiver queue operations are wrapped in irq-save/restore critical sections so the timer cannot preempt a partially mutated queue.
+IPC remains synchronous, zero-buffer rendezvous with FIFO sender/receiver wait queues. Queue mutation uses irq-save/restore protection. The M4 test retains four request/reply exchanges while the APIC timer preempts normal and address-space workers.
 
-A queued thread must be BLOCKED. Queue head and tail must either both be null or both be non-null. Dequeue clears the link before a thread can be queued elsewhere.
-
-The API still lacks capability checks, timeout/cancellation, priority inheritance and cross-core synchronization.
+Capabilities, timeouts, cancellation, priority inheritance and cross-core synchronization are not implemented.
 
 ## 9. Physical and virtual memory
 
-The physical allocator tracks at most 1 << 18 pages (1 GiB), using used and allocator-owned bitmaps. It validates Multiboot2 tags and reserves low memory, the kernel image and the Multiboot2 information block. It returns zeroed pages and rejects invalid/double frees.
+The PMM uses used and allocator-owned bitmaps over the first 1 GiB. It reserves low memory, the kernel image and the Multiboot2 information block, zeroes new pages and rejects invalid/double frees.
 
-The virtual-memory layer walks four levels, handles 1 GiB / 2 MiB / 4 KiB translation, splits a 2 MiB leaf before 4 KiB changes, and rejects writable+executable mappings. Kernel image permissions are:
-- Header/prefix: read-only, NX.
-- .text: read-only, executable.
-- .rodata: read-only, NX.
-- .data and .bss: writable, NX.
+The VM layer supports four-level walks, 1 GiB/2 MiB/4 KiB translation, 2 MiB split, W^X, NX and uncached MMIO leaves. The kernel image has RX text, read-only/NX header and rodata, and RW/NX data/BSS. Private user mappings are restricted to PML4 slot 1. Kernel mappings remain supervisor-only in every address-space root.
 
-MMIO mappings use a dedicated helper that sets writable, PCD, PWT and NX at the 4 KiB leaf. Thread stacks allocated after VM initialization are also marked writable/NX when NX is available. The broad identity mapping outside the kernel image remains a bootstrap convenience. Page-table reclamation and address-space objects are not implemented.
+The current implementation does not remove the first-1-GiB identity map. It does not implement per-process physical-memory accounting, page sharing/COW, swap, lazy demand paging, user guard-page growth or general-purpose VMAs.
 
 ## 10. QEMU integration validation
 
-make test builds a test kernel with a debug-exit endpoint, then boots the same disk image in three CPU configurations:
-- qemu64,+nx,+apic,-x2apic: xAPIC MMIO path.
-- qemu64,+nx,+apic,+x2apic: x2APIC MSR path.
-- qemu64,+nx,-apic: legacy 8259 PIC + PIT fallback.
+`make test` boots the same test disk in three CPU profiles:
+- `qemu64,+nx,+apic,-x2apic`: xAPIC MMIO.
+- `qemu64,+nx,+apic,+x2apic`: x2APIC MSR.
+- `qemu64,+nx,-apic`: legacy 8259 PIC + PIT fallback.
 
-The test-only BIOS sector loads the kernel image, fabricates a bounded Multiboot2 memory map and jumps to the real 32-bit kernel entry. QEMU validates the actual transition to long mode and runs the kernel.
+The test-only BIOS loader fabricates a minimal Multiboot2 information block and jumps to the real 32-bit kernel entry. It does not validate GRUB or a real firmware memory map.
 
 The suite covers:
-- Freestanding memory routines.
-- PMM allocation, zero-fill and accounting.
-- 4-level mapping, translation, protection, W^X and 2 MiB splitting.
-- Kernel image RX/R-NX/RW-NX permissions.
-- GDT/TSS descriptor, TSS selector, IST and APIC IDT vectors.
-- ACPI MADT discovery and IOAPIC masking/ISA route programming.
-- xAPIC and x2APIC timer calibration, periodic ticks and EOI path; plus PIC/PIT fallback timer ticks when CPUID hides APIC.
-- External interrupt vector stub dispatch, handler registration/context, delivery accounting, and IOAPIC unmask guard.
-- Spurious vector IDT dispatch without EOI.
-- Timer-driven preemption and two non-yielding CPU-bound workers.
+- Multiboot2 header, ELF64 x86-64 layout and freestanding memory primitives.
+- PMM allocation/zeroing/accounting and existing kernel image page protections.
+- Existing APIC/IOAPIC, external IRQ registration, EOI, timer preemption and PIC/PIT fallback.
+- Guarded kernel stacks, TSS.RSP0 and stack physical/virtual translation.
+- Independent CR3 roots with the same user VA mapped to different frames.
+- Effective U/RW/NX permission checks, W^X and private user-range validation.
+- Shared supervisor mapping visibility across roots, including a new PML4 branch created after cloning and a branch removal propagated to every root.
+- Timer-driven switching between two address-space workers, plus CR3 switch count.
+- Live-thread address-space destroy rejection, empty page-table pruning, recursive space teardown, stack reclamation and PMM free-page accounting.
 - Four synchronous IPC request/reply transactions.
 
-The BIOS test shim is not a general-purpose bootloader and does not validate GRUB. The current Termux environment has not produced or booted a GRUB ISO.
+The QEMU test passes only when each profile prints `ALL M4 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+
+## 11. Security and implementation limits
+
+The M4 spaces are distinct hardware page-table roots, but the test workers still execute at CPL0. Ring 0 can access user pages, so this is not yet a security boundary against untrusted code. A genuine process boundary requires CPL3 entry, syscall entry/exit, privilege validation, a user ELF loader and controlled IPC. Those are M5.
+
+The kernel page-table root still carries the broad 1 GiB identity mapping; the implementation is single-core; PCID and SMP TLB shootdown are not implemented. Address-space and stack pools are fixed-size. GRUB ISO boot is not tested in the current Termux environment.

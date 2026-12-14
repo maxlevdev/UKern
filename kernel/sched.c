@@ -10,6 +10,7 @@ static u32 thread_count;
 static thread_t *cur;
 static u64 context_switches;
 static u64 preempt_switches;
+static thread_t *reap_pending;
 
 thread_t *current(void) {
     return cur;
@@ -32,6 +33,9 @@ void sched_init(void) {
     thread_count = 1;
     context_switches = 0;
     preempt_switches = 0;
+    reap_pending = NULL;
+    if (!vm_space_switch(NULL))
+        panic("cannot activate kernel address space during scheduler init");
 
     cur = &threads[0];
     cur->id = 0;
@@ -52,8 +56,25 @@ static thread_t *find_next_ready(thread_t *from) {
     return from->state == T_READY ? from : NULL;
 }
 
+static void reap_thread_stack(thread_t *t) {
+    if (!t || t == cur || t->state != T_DEAD || !t->stack_va)
+        return;
+    if (!vm_kernel_stack_free(t->stack_pa, t->stack_va))
+        panic("cannot reclaim dead thread %u kernel stack", t->id);
+    t->stack_pa = 0;
+    t->stack_va = 0;
+    t->frame = NULL;
+}
+
 static trapframe_t *schedule_from_frame(trapframe_t *frame, bool timer_preempt) {
     if (!cur || !frame) panic("scheduler received invalid interrupt frame");
+
+    /* A previous dead thread is no longer executing on its stack at this trap. */
+    if (reap_pending && reap_pending != cur) {
+        thread_t *old = reap_pending;
+        reap_pending = NULL;
+        reap_thread_stack(old);
+    }
 
     thread_t *previous = cur;
     previous->frame = frame;
@@ -68,12 +89,20 @@ static trapframe_t *schedule_from_frame(trapframe_t *frame, bool timer_preempt) 
     next->state = T_RUNNING;
     tss_set_kernel_stack(next->id == 0
         ? (u64)boot_stack_top
-        : next->stack_pa + PAGE_SIZE);
+        : next->stack_va + PAGE_SIZE);
+
     if (next != previous) {
         ++context_switches;
         if (timer_preempt) ++preempt_switches;
         cur = next;
     }
+
+    if (!vm_space_switch(next->space))
+        panic("cannot switch to thread %u address space", next->id);
+
+    if (previous->state == T_DEAD)
+        reap_pending = previous;
+
     return next->frame;
 }
 
@@ -130,18 +159,20 @@ static NORETURN void thread_trampoline(void) {
     thread_exit();
 }
 
-thread_t *thread_create(const char *name, void (*fn)(void *), void *arg) {
-    if (!cur || !fn || !name) panic("invalid thread_create arguments");
+thread_t *thread_create_in_space(const char *name, void (*fn)(void *),
+                                 void *arg, vm_space_t *space) {
+    if (!cur || !fn || !name)
+        panic("invalid thread_create_in_space arguments");
 
     u64 flags = irq_save();
+    if (space && !vm_space_valid(space))
+        panic("thread references an invalid address space");
     if (thread_count >= MAX_THREADS)
         panic("thread table exhausted");
 
-    u64 stack = pmm_alloc();
-    if (!stack) panic("out of memory creating thread stack");
-
-    if (vm_nx_enabled() && !vm_protect(stack, VM_WRITE))
-        panic("cannot mark thread stack NX: %lx", stack);
+    u64 stack_pa = 0, stack_va = 0;
+    if (!vm_kernel_stack_alloc(&stack_pa, &stack_va))
+        panic("cannot allocate guarded kernel stack");
 
     thread_t *t = &threads[thread_count];
     memset(t, 0, sizeof(*t));
@@ -149,16 +180,18 @@ thread_t *thread_create(const char *name, void (*fn)(void *), void *arg) {
     t->name = name;
     t->fn = fn;
     t->arg = arg;
-    t->stack_pa = stack;
+    t->stack_pa = stack_pa;
+    t->stack_va = stack_va;
+    t->space = space;
     t->state = T_READY;
 
-    /* Build the exact interrupt frame consumed by isr_common + IRETQ.
-       The fake return word gives a SysV-compatible RSP (8 mod 16) at entry. */
-    u64 stack_top = stack + PAGE_SIZE;
+    /* Build the IRETQ frame on the dedicated virtual stack, with an unmapped
+       guard page on either side. Its backing frame remains allocator-owned. */
+    u64 stack_top = stack_va + PAGE_SIZE;
     u64 *sp = (u64 *)stack_top;
-    *--sp = 0;                    /* fake return address at restored RSP */
-    *--sp = 0x10;                 /* SS (long-mode IRETQ frame) */
-    *--sp = stack_top - sizeof(u64); /* RSP to use after IRETQ */
+    *--sp = 0;                    /* fake return address */
+    *--sp = 0x10;                 /* SS */
+    *--sp = stack_top - sizeof(u64);
     *--sp = 0x202;                /* RFLAGS: reserved bit + IF */
     *--sp = 0x08;                 /* kernel CS */
     *--sp = (u64)thread_trampoline;
@@ -189,8 +222,36 @@ thread_t *thread_create(const char *name, void (*fn)(void *), void *arg) {
         t->frame->rsp != stack_top - sizeof(u64))
         panic("invalid initial IRETQ frame for thread %u", t->id);
 
-    kprintf("sched: created thread %u (%s), stack=%lx\n",
-            t->id, t->name, t->stack_pa);
+    kprintf("sched: created thread %u (%s), stack=%lx va=%lx space=%s\n",
+            t->id, t->name, t->stack_pa, t->stack_va,
+            space ? "private" : "kernel");
     irq_restore(flags);
     return t;
+}
+
+thread_t *thread_create(const char *name, void (*fn)(void *), void *arg) {
+    return thread_create_in_space(name, fn, arg, NULL);
+}
+
+u32 sched_live_non_kernel_threads(void) {
+    u32 live = 0;
+    for (u32 i = 1; i < thread_count; ++i)
+        if (threads[i].state != T_DEAD) ++live;
+    return live;
+}
+
+u32 sched_space_references(const vm_space_t *space) {
+    if (!space) return 0;
+    u32 refs = 0;
+    for (u32 i = 0; i < thread_count; ++i)
+        if (threads[i].state != T_DEAD && threads[i].space == space)
+            ++refs;
+    return refs;
+}
+
+void sched_reap_dead(void) {
+    for (u32 i = 1; i < thread_count; ++i)
+        if (&threads[i] != cur && threads[i].state == T_DEAD)
+            reap_thread_stack(&threads[i]);
+    reap_pending = NULL;
 }

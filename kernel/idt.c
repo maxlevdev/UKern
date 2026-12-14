@@ -128,7 +128,7 @@ bool cpu_tables_selftest(void) {
     thread_t *running = current();
     u64 expected_rsp0 = (!running || running->id == 0)
         ? (u64)boot_stack_top
-        : running->stack_pa + PAGE_SIZE;
+        : running->stack_va + PAGE_SIZE;
 
     return tr == 0x28 && tss.rsp0 == expected_rsp0 &&
            tss.ist1 != 0 && tss.ist2 != 0 &&

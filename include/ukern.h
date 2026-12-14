@@ -44,6 +44,7 @@ static inline u8 inb(u16 p) { u8 v; __asm__ volatile("inb %1,%0" : "=a"(v) : "Nd
 static inline void outl(u16 p, u32 v) { __asm__ volatile("outl %0,%1" :: "a"(v), "Nd"(p)); }
 static inline u64 read_cr2(void) { u64 v; __asm__ volatile("mov %%cr2,%0" : "=r"(v)); return v; }
 static inline u64 read_cr3(void) { u64 v; __asm__ volatile("mov %%cr3,%0" : "=r"(v)); return v; }
+static inline void write_cr3(u64 v) { __asm__ volatile("mov %0,%%cr3" :: "r"(v) : "memory"); }
 static inline u64 read_msr(u32 msr) {
     u32 lo, hi;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
@@ -99,6 +100,24 @@ bool vm_protect(u64 va, u64 flags);
 bool vm_translate(u64 va, u64 *pa_out, u64 *flags_out);
 bool vm_map_mmio(u64 va, u64 pa);
 bool vm_nx_enabled(void);
+
+/* M4: isolated user address-space roots with a shared supervisor kernel map. */
+typedef struct vm_space vm_space_t;
+#define VM_USER_BASE  0x0000008000000000ULL /* PML4 slot 1: 512 GiB */
+#define VM_USER_LIMIT 0x0000010000000000ULL /* end of the private 512 GiB slot */
+bool vm_space_create(vm_space_t **out);
+bool vm_space_valid(const vm_space_t *space);
+bool vm_space_switch(vm_space_t *space); /* NULL selects the kernel CR3 */
+vm_space_t *vm_space_current(void);
+u64 vm_space_switch_count(void);
+bool vm_space_map_new(vm_space_t *space, u64 va, u64 flags, u64 *pa_out);
+bool vm_space_unmap(vm_space_t *space, u64 va); /* unmaps and frees the owned frame */
+bool vm_space_protect(vm_space_t *space, u64 va, u64 flags);
+bool vm_space_translate(const vm_space_t *space, u64 va,
+                        u64 *pa_out, u64 *flags_out);
+bool vm_space_destroy(vm_space_t *space); /* reclaims user leaves and page tables */
+bool vm_kernel_stack_alloc(u64 *pa_out, u64 *va_out);
+bool vm_kernel_stack_free(u64 pa, u64 va); /* caller must no longer execute on it */
 
 /* ---- ACPI MADT and APIC platform description ---- */
 #define ACPI_MAX_IOAPICS 4
@@ -160,11 +179,18 @@ typedef struct thread {
     msg_t msg;
     void (*fn)(void *);
     void *arg;
-    u64 stack_pa;
+    u64 stack_pa;               /* physical backing page */
+    u64 stack_va;               /* guarded virtual kernel stack page */
+    vm_space_t *space;           /* NULL for the kernel address space */
 } thread_t;
 
 void sched_init(void);
 thread_t *thread_create(const char *name, void (*fn)(void *), void *arg);
+thread_t *thread_create_in_space(const char *name, void (*fn)(void *),
+                                 void *arg, vm_space_t *space);
+u32 sched_space_references(const vm_space_t *space);
+u32 sched_live_non_kernel_threads(void);
+void sched_reap_dead(void);
 thread_t *current(void);
 void yield(void);
 void block(void);
