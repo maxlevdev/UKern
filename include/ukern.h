@@ -222,6 +222,9 @@ thread_t *thread_create_in_space(const char *name, void (*fn)(void *),
                                  void *arg, vm_space_t *space);
 thread_t *thread_create_user(const char *name, vm_space_t *space, u64 entry, u64 user_stack);
 trapframe_t *sched_user_syscall(trapframe_t *frame);
+trapframe_t *sched_user_fault(trapframe_t *frame, u32 vector,
+                              u64 error, u64 address);
+u64 sched_user_fault_count(void);
 u64 sched_user_exit_count(void);
 u64 sched_user_last_status(void);
 u64 sched_user_denied_count(void);
@@ -270,12 +273,16 @@ bool cap_lookup(cap_table_t *table, u64 handle, cap_type_t type,
 u32 cap_live_count(const cap_table_t *table);
 
 /* ---- process ownership and deferred user-process reclamation ---- */
-typedef enum { P_FREE, P_READY, P_RUNNING, P_BLOCKED, P_EXITED } process_state_t;
+typedef enum { P_FREE, P_READY, P_RUNNING, P_BLOCKED, P_EXITED, P_FAULTED } process_state_t;
 bool process_adopt_user(const char *name, vm_space_t *space,
                         thread_t *main_thread, process_t **out);
 process_state_t process_state(const process_t *process);
 u32 process_id(const process_t *process);
 u64 process_exit_status(const process_t *process);
+u32 process_fault_vector(const process_t *process);
+u64 process_fault_error(const process_t *process);
+u64 process_fault_rip(const process_t *process);
+u64 process_fault_address(const process_t *process);
 u32 process_live_count(void);
 u32 process_created_count(void);
 u32 process_reaped_count(void);
@@ -284,6 +291,8 @@ void process_thread_ready(process_t *process);
 void process_thread_running(process_t *process);
 void process_thread_blocked(process_t *process);
 void process_thread_exited(process_t *process, u64 status);
+void process_thread_faulted(process_t *process, u32 vector, u64 error,
+                            u64 rip, u64 address);
 
 /* ---- self tests / platform ---- */
 void kernel_selftest(void);

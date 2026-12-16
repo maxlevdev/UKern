@@ -1,4 +1,4 @@
-# ukern architecture notes — M9
+# ukern architecture notes — M10
 
 ## 1. Boot and shared kernel map
 
@@ -131,11 +131,11 @@ The suite covers:
 - CPL3 task entry and exit, endpoint capability generation/attenuation/revocation, and table/slot capacity rejection.
 - Capability-denied user receive, permitted user send, separate-capability receive, cross-page user-copy preflight and user message copyout.
 
-The current QEMU test passes only when each profile prints `ALL M9 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
+The current QEMU test passes only when each profile prints `ALL M10 KERNEL SELF-TESTS PASSED` and exits through the debug-exit device.
 
 ## 11. Security and implementation limits
 
-M4 initially verified distinct CR3 roots with CPL0 workers. M5 added CPL3 execution, M6 added typed endpoint capabilities and user-to-server IPC, and M7 added a bounded static ELF64 loader. This still is not a safe general-purpose process boundary: there is no per-process fault recovery or complete object-lifetime/device-capability model.
+M4 initially verified distinct CR3 roots with CPL0 workers. M5 added CPL3 execution, M6 added typed endpoint capabilities and user-to-server IPC, and M7 added a bounded static ELF64 loader. M10 contains selected synchronous CPL3 exceptions, but this is not a safe general-purpose process boundary or a complete object-lifetime/device-capability model.
 
 The kernel page-table root still carries the broad 1 GiB identity mapping; the implementation is single-core; PCID and SMP TLB shootdown are not implemented. Address-space and stack pools are fixed-size. GRUB ISO boot is not tested in the current Termux environment.
 
@@ -197,11 +197,11 @@ Denied capability lookup returns `-13`; invalid user memory returns `-14`; unkno
 
 The M6 user smoke task first attempts receive using a SEND-only endpoint capability and must receive `-EACCES`. It then sends a request to a kernel endpoint server. The server validates the request and sends a transformed reply. The user task receives that reply using a separate RECV-only capability, then exits with status `0x55`. The test verifies the reply was copied into user memory, the denied-call counter incremented once, the server observed the expected request, the capability lineage/revocation checks passed, and the user address space and CSpace are reclaimed.
 
-The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M9 KERNEL SELF-TESTS PASSED`.
+The matrix runs with xAPIC, x2APIC, and legacy PIC/PIT. Success is marked by `ALL M10 KERNEL SELF-TESTS PASSED`.
 
 ### M6 baseline limits, updated by M7
 
-Only endpoint capabilities are implemented; memory and IRQ capability types are not. Capability transfer is kernel-provisioned rather than carried as IPC metadata. No endpoint close/cancellation/timeout exists. The CSpace is per-thread rather than shared by a process group. M6 itself had no ELF loader; M7 adds static `ET_EXEC` only. Dynamic ELF loading, relocations, syscall fast entry, validated user fault recovery, SMP locks, and TLB shootdown remain future work. A faulting user program can still panic the kernel, so the overall project is not a production security boundary.
+Only endpoint capabilities are implemented; memory and IRQ capability types are not. Capability transfer is kernel-provisioned rather than carried as IPC metadata. No endpoint close/cancellation/timeout exists. The CSpace is per-thread rather than shared by a process group. M6 itself had no ELF loader; M7 adds static `ET_EXEC` only. Dynamic ELF loading, relocations, syscall fast entry, complete exception policy, signal delivery, process restart, SMP locks, and TLB shootdown remain future work. Unsupported user exceptions and kernel faults can still panic the kernel; this is not a production security boundary.
 
 
 ## M7: bounded static ELF64 user applications
@@ -269,6 +269,6 @@ The user exit syscall records the status and marks the process `EXITED`, then ma
 
 The QEMU test checks ownership at creation, retained `EXITED`/status `0x55` after stack and CSpace cleanup, and final reaping with the address-space root and process slot released. This is a bounded lifecycle demonstrator, not a hardened concurrent process manager.
 
-### M9 limits
+### M9 limits, updated by M10
 
-The kernel still uses fixed-size static tables, runs on one CPU, and has no per-process user fault recovery. The boot module has no cryptographic authenticity check. Physical tracking and identity mapping are limited to the first 1 GiB. The BIOS test does not replace GRUB/UEFI validation.
+The kernel still uses fixed-size static tables and runs on one CPU. M10 contains a bounded set of synchronous CPL3 exceptions for process-owned threads; it does not recover kernel faults, NMI, double fault, machine check, reserved vectors, or unsupported virtualization exceptions. There is no signal delivery, core dump, restart policy, exception upcall, SMP synchronization, or complete security boundary. The boot module has no cryptographic authenticity check. Physical tracking and identity mapping are limited to the first 1 GiB. The BIOS test does not replace GRUB/UEFI validation.

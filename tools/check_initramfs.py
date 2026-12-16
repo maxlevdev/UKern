@@ -94,7 +94,7 @@ def main() -> None:
     motd = files.get("etc/motd")
     if not app or app[:4] != b"\x7fELF":
         fail("/bin/init is missing or is not ELF")
-    if not motd or b"ukern M9" not in motd:
+    if not motd or b"ukern M10" not in motd:
         fail("/etc/motd is missing or unexpected")
     print(
         f"initramfs-check: PASS: newc entries={entries}, files={len(files)}, "

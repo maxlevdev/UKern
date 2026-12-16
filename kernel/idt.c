@@ -142,10 +142,39 @@ bool cpu_tables_selftest(void) {
            idt[0xf0].attr == 0xee && idt[255].attr == 0x8e;
 }
 
+static bool exception_is_containable_user_fault(u64 vector) {
+    switch (vector) {
+    case 0:  /* #DE */
+    case 1:  /* #DB */
+    case 3:  /* #BP */
+    case 4:  /* #OF */
+    case 5:  /* #BR */
+    case 6:  /* #UD */
+    case 7:  /* #NM */
+    case 10: /* #TS */
+    case 11: /* #NP */
+    case 12: /* #SS */
+    case 13: /* #GP */
+    case 14: /* #PF */
+    case 16: /* #MF */
+    case 17: /* #AC */
+    case 19: /* #XM */
+    case 21: /* #CP */
+        return true;
+    default:
+        return false;
+    }
+}
+
 trapframe_t *trap_dispatch(trapframe_t *f) {
     if (!f) panic("invalid trap frame");
 
     if (f->vector < 32) {
+        if ((f->cs & 3) == 3 &&
+            exception_is_containable_user_fault(f->vector)) {
+            u64 address = f->vector == 14 ? read_cr2() : 0;
+            return sched_user_fault(f, (u32)f->vector, f->err, address);
+        }
         const char *name = exception_names[f->vector];
         kprintf("\n!! exception %lu (%s), error=%lx\n",
                 f->vector, name, f->err);

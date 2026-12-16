@@ -12,6 +12,7 @@ static u64 context_switches;
 static u64 preempt_switches;
 static thread_t *reap_pending;
 static u64 user_exit_count, user_last_status, user_denied_count;
+static u64 user_fault_count;
 
 thread_t *current(void) {
     return cur;
@@ -35,6 +36,7 @@ void sched_init(void) {
     context_switches = 0;
     preempt_switches = 0;
     reap_pending = NULL; user_exit_count = 0; user_last_status = 0;
+    user_fault_count = 0; user_denied_count = 0;
     if (!vm_space_switch(NULL))
         panic("cannot activate kernel address space during scheduler init");
 
@@ -306,6 +308,22 @@ thread_t *thread_create_user(const char *name, vm_space_t *space,
     return t;
 }
 
+trapframe_t *sched_user_fault(trapframe_t *frame, u32 vector,
+                              u64 error, u64 address) {
+    if (!frame || (frame->cs & 3) != 3 || !cur ||
+        cur->state != T_RUNNING || !cur->process)
+        panic("unowned or invalid CPL3 exception (vector=%u)", vector);
+
+    ++user_fault_count;
+    process_thread_faulted(cur->process, vector, error, frame->rip, address);
+    kprintf("fault: contained CPL3 exception thread=%u process=%u vector=%u "
+            "rip=%lx error=%lx address=%lx\n",
+            cur->id, process_id(cur->process), vector, frame->rip,
+            error, address);
+    cur->state = T_DEAD;
+    return schedule_from_frame(frame, false);
+}
+
 trapframe_t *sched_user_syscall(trapframe_t *frame) {
     if (!frame || (frame->cs & 3) != 3 || !cur || cur->state != T_RUNNING)
         panic("invalid user syscall origin");
@@ -354,6 +372,7 @@ trapframe_t *sched_user_syscall(trapframe_t *frame) {
     return frame;
 }
 
+u64 sched_user_fault_count(void) { return user_fault_count; }
 u64 sched_user_exit_count(void) { return user_exit_count; }
 u64 sched_user_last_status(void) { return user_last_status; }
 u64 sched_user_denied_count(void) { return user_denied_count; }

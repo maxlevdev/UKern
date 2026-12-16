@@ -122,7 +122,7 @@ static void format_hex_argument(u64 value, char out[19]) {
 
 void kmain(u64 mbi) {
     serial_init();
-    kprintf("\nukern x86_64 microkernel / milestone M9\n");
+    kprintf("\nukern x86_64 microkernel / milestone M10\n");
     kprintf("boot: Multiboot2 info=%lx\n", mbi);
 
     idt_init();
@@ -158,7 +158,7 @@ void kmain(u64 mbi) {
         !initramfs_mount(&rootfs, initramfs_data, initramfs_size))
         panic("cannot mount Multiboot2 CPIO newc initramfs module");
     initramfs_file_t init_file, motd_file;
-    static const char expected_motd[] = "ukern M9\nExternal Multiboot2 CPIO newc initramfs module mounted read-only.\nUser applications are loaded by path and owned by a process lifecycle.\n";
+    static const char expected_motd[] = "ukern M10\nExternal Multiboot2 CPIO newc initramfs module mounted read-only.\nUser applications are loaded by path and owned by a process lifecycle.\n";
     if (!initramfs_lookup(&rootfs, "/bin/init", &init_file) ||
         (init_file.mode & 0111U) == 0 || init_file.size < 64 ||
         !initramfs_lookup(&rootfs, "etc/motd", &motd_file) ||
@@ -385,6 +385,67 @@ void kmain(u64 mbi) {
         panic("cannot establish user process ownership and initial lifecycle state");
     kprintf("[test] PASS: process %u owns the user address space and main thread\n",
             process_id(init_process));
+
+    /* A separate process executes UD2. The exception must terminate only that
+       process, retain the fault record, and leave the kernel/test process alive. */
+    vm_space_t *fault_space = NULL;
+    const u64 fault_entry = VM_USER_BASE + 0x00400000ULL;
+    const u64 fault_stack = VM_USER_LIMIT;
+    u64 fault_code_pa = 0, fault_stack_pa = 0;
+    if (!vm_space_create(&fault_space) ||
+        !vm_space_map_new(fault_space, fault_entry,
+                          VM_USER | VM_EXEC, &fault_code_pa) ||
+        !vm_space_map_new(fault_space, fault_stack - PAGE_SIZE,
+                          VM_USER | VM_WRITE, &fault_stack_pa) ||
+        !fault_code_pa || !fault_stack_pa)
+        panic("cannot construct isolated user-fault address space");
+    memset((void *)fault_code_pa, 0x90, PAGE_SIZE);
+    ((u8 *)fault_code_pa)[0] = 0x0f; /* UD2: architecturally defined #UD */
+    ((u8 *)fault_code_pa)[1] = 0x0b;
+    thread_t *fault_thread = thread_create_user("fault-probe", fault_space,
+                                                 fault_entry, fault_stack);
+    process_t *fault_process = NULL;
+    if (!fault_thread ||
+        !process_adopt_user("fault-probe", fault_space,
+                            fault_thread, &fault_process) ||
+        process_state(fault_process) != P_READY ||
+        process_live_count() != 2 || process_created_count() != 2)
+        panic("cannot establish isolated fault-test process");
+    kprintf("[test] PASS: isolated CPL3 #UD process constructed at %lx\n",
+            fault_entry);
+
+    /* A second process performs a read from an unmapped user page. This checks
+       the page-fault error code and CR2 capture, not only generic exception flow. */
+    vm_space_t *page_fault_space = NULL;
+    const u64 page_fault_entry = VM_USER_BASE + 0x00500000ULL;
+    const u64 page_fault_address = VM_USER_BASE + 0x00008000ULL;
+    u64 page_fault_code_pa = 0, page_fault_stack_pa = 0;
+    if (!vm_space_create(&page_fault_space) ||
+        !vm_space_map_new(page_fault_space, page_fault_entry,
+                          VM_USER | VM_EXEC, &page_fault_code_pa) ||
+        !vm_space_map_new(page_fault_space, fault_stack - PAGE_SIZE,
+                          VM_USER | VM_WRITE, &page_fault_stack_pa) ||
+        !page_fault_code_pa || !page_fault_stack_pa)
+        panic("cannot construct isolated user-page-fault address space");
+    u8 *page_fault_code = (u8 *)page_fault_code_pa;
+    memset(page_fault_code, 0x90, PAGE_SIZE);
+    page_fault_code[0] = 0x48; /* movabs imm64, %rax */
+    page_fault_code[1] = 0xb8;
+    memcpy(page_fault_code + 2, &page_fault_address, sizeof(page_fault_address));
+    page_fault_code[10] = 0x48; /* mov (%rax), %rax -> user read #PF */
+    page_fault_code[11] = 0x8b;
+    page_fault_code[12] = 0x00;
+    thread_t *page_fault_thread = thread_create_user(
+        "page-fault-probe", page_fault_space, page_fault_entry, fault_stack);
+    process_t *page_fault_process = NULL;
+    if (!page_fault_thread ||
+        !process_adopt_user("page-fault-probe", page_fault_space,
+                            page_fault_thread, &page_fault_process) ||
+        process_state(page_fault_process) != P_READY ||
+        process_live_count() != 3 || process_created_count() != 3)
+        panic("cannot establish isolated page-fault process");
+    kprintf("[test] PASS: isolated CPL3 #PF process constructed; target=%lx\n",
+            page_fault_address);
     kprintf("[test] PASS: initramfs /bin/init ELF64 ET_EXEC validated and loaded: entry=%lx segments=%u image-pages=%u stack-pages=%u\n",
             user_image.entry,user_image.load_segments,user_image.image_pages,user_image.stack_pages);
     kprintf("[test] PASS: malformed/truncated/W+X/overlapping ELF rejection leaves PMM unchanged\n");
@@ -426,16 +487,16 @@ void kmain(u64 mbi) {
         panic("capability table capacity or attenuated derivation check failed");
     if (!cap_table_destroy(capacity_caps)) panic("cannot destroy capability capacity-test table");
 
-    /* Two tables are already live (kernel root and user CSpace). Exhaust all
-       remaining 30 fixed table slots and verify the next allocation fails. */
-    cap_table_t *pool_tables[30];
-    for (u32 i=0;i<30;i++)
+    /* Kernel root and three user processes own four persistent CSpaces. Exhaust
+       the remaining 28 slots and verify that a 33rd table is rejected. */
+    cap_table_t *pool_tables[28];
+    for (u32 i=0;i<28;i++)
         if (!cap_table_create(&pool_tables[i]))
             panic("capability table pool exhausted before 32 live tables");
     cap_table_t *pool_overflow=NULL;
     if (cap_table_create(&pool_overflow))
         panic("capability table pool accepted a 33rd live table");
-    for (u32 i=0;i<30;i++)
+    for (u32 i=0;i<28;i++)
         if (!cap_table_destroy(pool_tables[i]))
             panic("cannot destroy capability table pool test slot %u",i);
 
@@ -479,7 +540,8 @@ void kmain(u64 mbi) {
     timer_start();
 
     /* These loops never yield: timer preemption must progress both address spaces. */
-    while (timer_ticks() < TIMER_TEST_TICKS || !demo_done || !user_server_done || sched_user_exit_count()!=1)
+    while (timer_ticks() < TIMER_TEST_TICKS || !demo_done || !user_server_done ||
+           sched_user_exit_count() != 1 || sched_user_fault_count() != 2)
         cpu_relax();
 
     stop_workers = 1;
@@ -495,9 +557,31 @@ void kmain(u64 mbi) {
     if (thread_cap_table(user_thread) != NULL)
         panic("terminated user thread retained its capability table");
     if (process_state(init_process) != P_EXITED ||
-        process_exit_status(init_process) != 0x55 || process_live_count() != 1)
+        process_exit_status(init_process) != 0x55 || process_live_count() != 3)
         panic("user process did not retain its exit status after thread termination");
+    if (process_state(fault_process) != P_FAULTED ||
+        process_fault_vector(fault_process) != 6 ||
+        process_fault_error(fault_process) != 0 ||
+        process_fault_rip(fault_process) != fault_entry ||
+        process_fault_address(fault_process) != 0 ||
+        thread_cap_table(fault_thread) != NULL ||
+        fault_thread->stack_pa || fault_thread->stack_va || fault_thread->frame)
+        panic("CPL3 #UD was not isolated or its fault record/resources are invalid");
+    if (process_state(page_fault_process) != P_FAULTED ||
+        process_fault_vector(page_fault_process) != 14 ||
+        process_fault_error(page_fault_process) != 4 ||
+        process_fault_rip(page_fault_process) != page_fault_entry + 10 ||
+        process_fault_address(page_fault_process) != page_fault_address ||
+        thread_cap_table(page_fault_thread) != NULL ||
+        page_fault_thread->stack_pa || page_fault_thread->stack_va ||
+        page_fault_thread->frame)
+        panic("CPL3 #PF was not isolated or CR2/error metadata is invalid");
     kprintf("[test] PASS: process state retained EXITED/status=0x55 after stack and CSpace cleanup\n");
+    kprintf("[test] PASS: CPL3 #UD isolated; vector=6 RIP=%lx\n",
+            process_fault_rip(fault_process));
+    kprintf("[test] PASS: CPL3 #PF isolated; vector=14 error=%lx CR2=%lx\n",
+            process_fault_error(page_fault_process),
+            process_fault_address(page_fault_process));
     if (!cpu_tables_selftest())
         panic("TSS RSP0 did not follow scheduler-selected kernel stack");
     kprintf("[test] PASS: TSS RSP0 tracks the running thread stack\n");
@@ -517,11 +601,12 @@ void kmain(u64 mbi) {
         worker_counts[0] == 0 || worker_counts[1] == 0 ||
         workers_done != 2 || domain_workers_done != 2 ||
         domain_progress[0] == 0 || domain_progress[1] == 0 ||
-        vm_space_switch_count() == 0 || sched_user_exit_count()!=1 || sched_user_last_status()!=0x55 ||
+        vm_space_switch_count() == 0 || sched_user_exit_count()!=1 ||
+        sched_user_last_status()!=0x55 || sched_user_fault_count()!=2 ||
         sched_user_denied_count()!=1 || user_server_label!=0xcafe ||
         user_server_payload!=0x1122334455667788ULL ||
         ep_request.receives != 4 || ep_reply.receives != 4)
-        panic("M9 boot-module/process/APIC/initramfs/ELF64/VM-domain/capability/IPC integration test failed");
+        panic("M10 boot-module/process/fault-isolation/APIC/initramfs/ELF64/VM-domain/capability/IPC integration test failed");
 
     /* B's final leaf is unmapped and its empty tables are pruned. A retains a
        leaf so destroy() must recursively release its private subtree. */
@@ -538,11 +623,15 @@ void kmain(u64 mbi) {
         panic("user IPC reply copyout did not reach user memory");
     if (!vm_space_destroy(space_a) || !vm_space_destroy(space_b))
         panic("address-space destruction refused a quiescent worker domain");
-    if (process_reap_exited() != 1 || process_state(init_process) != P_FREE ||
-        process_live_count() != 0 || process_reaped_count() != 1 ||
-        user_thread->space != NULL || user_thread->process != NULL)
+    if (process_reap_exited() != 3 || process_state(init_process) != P_FREE ||
+        process_state(fault_process) != P_FREE ||
+        process_state(page_fault_process) != P_FREE || process_live_count() != 0 ||
+        process_reaped_count() != 3 || user_thread->space != NULL ||
+        user_thread->process != NULL || fault_thread->space != NULL ||
+        fault_thread->process != NULL || page_fault_thread->space != NULL ||
+        page_fault_thread->process != NULL)
         panic("exited process did not release its address space and process slot");
-    kprintf("[test] PASS: process reaper released address space, main-thread link and process slot\n");
+    kprintf("[test] PASS: process reaper released normal, #UD and #PF address spaces, thread links and process slots\n");
     /* Four pre-baseline thread stacks plus the two page-table pages for the
        guarded-stack arena are reclaimed here. All post-baseline allocations
        (two address spaces, user frames/tables, and two private stacks) net to 0. */
@@ -556,6 +645,6 @@ void kmain(u64 mbi) {
     kprintf("[test] PASS: ELF64 user IPC send/receive round trip, receive-right denial and copyin/copyout\n");
     kprintf("[test] PASS: capability table and address-space reclamation\n");
     kprintf("[test] PASS: Ring 3 ELF64 application IPC roundtrip and exit status=%lx, denied syscalls=%lu\n",sched_user_last_status(),sched_user_denied_count());
-    kprintf("ALL M9 KERNEL SELF-TESTS PASSED\n");
+    kprintf("ALL M10 KERNEL SELF-TESTS PASSED\n");
     qemu_exit(0);
 }

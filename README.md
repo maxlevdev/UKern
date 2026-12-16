@@ -2,7 +2,7 @@
 
 **ukern** is an x86-64 microkernel research prototype. It explores physical and virtual memory management, CPU exceptions and interrupts, preemptive scheduling, CR3-based address spaces, CPL3 execution, typed capabilities, synchronous IPC, a bounded ELF64 loader, and a read-only initramfs file namespace. It is not a general-purpose operating system or a security-certified kernel.
 
-> **Current milestone: M9.0.0 — external Multiboot2 initramfs modules and explicit user-process lifecycle.** The kernel, user application and archive are cross-built on ARM64 Termux for x86-64. The integrated QEMU matrix covers xAPIC, x2APIC and legacy PIC/PIT.
+> **Current milestone: M10.0.0 — contained CPL3 exceptions and fault-aware process reclamation.** The kernel, user application and archive are cross-built on ARM64 Termux for x86-64. The integrated QEMU matrix covers xAPIC, x2APIC and legacy PIC/PIT.
 
 ## Implemented subsystems
 
@@ -17,12 +17,12 @@
 | Virtual memory | Four-level paging, 4 KiB map/protect/unmap, 2 MiB split, W^X/NX, MMIO | No PCID or SMP TLB shootdown |
 | Address spaces | Private user PML4, shared supervisor mappings, CR3 switching, reclamation | 16 fixed address-space slots |
 | Kernel stacks | RW/NX stack page with unmapped guard pages | 32 fixed slots; NX required |
-| User mode | IRETQ CPL3 entry, RX/RW-NX mappings, DPL3 syscall vector `0xF0` | No SYSCALL/SYSRET fast path or per-process fault recovery |
+| User mode | IRETQ CPL3 entry, RX/RW-NX mappings, DPL3 syscall vector `0xF0`, bounded synchronous exception containment | No SYSCALL/SYSRET fast path, signal delivery or exception upcalls |
 | Capabilities | Generation handles, endpoint type, SEND/RECV/GRANT, attenuation, lineage revocation | 32 tables × 16 slots; endpoint objects only |
 | User IPC | Capability-checked send/receive and page-wise copyin/copyout | Synchronous rendezvous; no timeout/cancel or cross-core transport |
 | ELF64 loader | Bounded static `ET_EXEC`, `PT_LOAD`, BSS zeroing, RX/R/RW-NX, argv/auxv stack | No `ET_DYN`, PIE, relocation, interpreter, TLS, or dynamic linker |
 | Initramfs | Bounded CPIO `newc` parser, canonical-path lookup, external Multiboot2 module, PMM reservation | Read-only archive; no writable VFS, file handles or demand paging |
-| Processes | Fixed process objects, address-space/main-thread ownership, exit-status retention, deferred address-space reaping | Single main thread per process; fixed 16 process slots; no fork/exec or user-fault recovery |
+| Processes | Fixed process objects, address-space/main-thread ownership, normal exit/fault distinction, fault records and deferred address-space reaping | Single main thread per process; fixed 16 process slots; no fork/exec or restart policy |
 
 ## M9: external boot modules and process lifecycle
 
@@ -82,18 +82,26 @@ make test
 - x2APIC: `qemu64,+nx,+apic,+x2apic`
 - legacy: `qemu64,+nx,-apic`
 
-Each profile must print `ALL M9 KERNEL SELF-TESTS PASSED` and exit through the QEMU debug-exit device. M9 verifies external module discovery, usable-memory and overlap checks, PMM module-page reservation across 256 allocations, process ownership/state/exit-status tracking, deferred address-space destruction and process-slot release. It retains the CPIO/ELF parser negatives and the M3–M8 VM, scheduler, APIC, capability and IPC regression tests.
+Each profile must print `ALL M10 KERNEL SELF-TESTS PASSED` and exit through the QEMU debug-exit device. M10 adds a second CPL3 process that executes UD2. The kernel records vector/error/RIP/fault address, terminates only that process, defers stack and CSpace cleanup until after the context switch, and later reclaims its address space and process slot. The normal CPL3 IPC process must still complete with its original exit status. The suite retains external-module reservation, CPIO/ELF negative cases, and the M3–M9 VM, scheduler, APIC, capability and IPC regressions.
 
 The test-only BIOS harness uses a 512-byte boot sector plus a four-sector second stage. It fabricates a Multiboot2 memory-map and module handoff, placing the kernel at 1 MiB and the archive at 2 MiB. This exercises the kernel's module interface but does not verify a real GRUB loader, UEFI, firmware memory-map variants or physical hardware. The `make iso` target writes a GRUB `module2` configuration; it could not be exercised here because `grub-mkrescue` is not installed.
 
+## M10: user exception containment and fault-aware reaping
+
+The trap dispatcher now distinguishes recoverable exceptions originating at CPL3 from kernel-origin exceptions. A bounded allowlist covers ordinary synchronous user faults such as #UD, #GP and #PF. NMI, double fault, machine check, reserved vectors, and exceptions without a supported user policy remain fatal rather than being misclassified as process-local failures.
+
+For a contained user fault, the scheduler validates that the current thread belongs to a process, records the exception vector, architectural error code, saved RIP and (for #PF) CR2, marks the process `P_FAULTED`, marks its thread dead, and switches to another runnable context. The faulting kernel stack and capability table are reclaimed only after switching away. The process reaper then destroys the now-unreferenced address space and releases the process slot. Normal `P_EXITED` status remains distinct from `P_FAULTED` metadata.
+
+The QEMU integration creates two private faulting processes: one executes UD2 and another reads an unmapped user page. It verifies #UD metadata and the #PF error code/CR2 address, reclaims both faulting CSpaces and kernel stacks, confirms the ordinary user IPC process continues and exits normally, and eventually destroys all three process address spaces. This is fault containment for the implemented single-core prototype, not a complete security boundary.
+
 ## Known limitations — not claimed as complete
 
-M9 verifies a bounded external boot-module handoff and a single-thread user-process lifetime, while preserving M8's read-only archive and ELF loading path. It is still not a general-purpose or production-safe process environment.
+M10 verifies bounded external boot-module handoff, normal process exit, and containment of selected synchronous CPL3 exceptions. It is still not a general-purpose or production-safe process environment.
 
 1. No `ET_DYN`, PIE, relocations, dynamic linker, shared libraries, interpreter, TLS, or demand paging.
 2. Initramfs is an external read-only Multiboot2 module; no writable filesystem, general VFS, file descriptors, or file-backed demand paging exist. Module contents are not cryptographically authenticated.
 3. The parser supports `070701` regular files and directories only; no CRC variant, symlinks, device nodes, or archive mutation.
-4. User exceptions and page faults still panic the kernel; there is no per-process fault recovery.
+4. Kernel-origin exceptions and unsupported user vectors remain fatal. Only the documented synchronous CPL3 exception allowlist is contained; there is no signal delivery, exception upcall or restart policy.
 5. Capability objects are endpoint-only; memory/IRQ capabilities and capability transfer through IPC are not implemented.
 6. No timeout, cancellation, endpoint close protocol, or asynchronous IPC queues.
 7. The scheduler is single-core; no SMP locks, AP bring-up, per-CPU run queues, or TLB shootdown.

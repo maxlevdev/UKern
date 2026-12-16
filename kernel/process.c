@@ -9,6 +9,10 @@ struct process {
     vm_space_t *space;
     thread_t *main_thread;
     u64 exit_status;
+    u32 fault_vector;
+    u64 fault_error;
+    u64 fault_rip;
+    u64 fault_address;
     bool used;
 };
 
@@ -114,11 +118,59 @@ void process_thread_blocked(process_t *process) {
 void process_thread_exited(process_t *process, u64 status) {
     if (!process) return;
     u64 flags = irq_save();
-    if (process_valid(process)) {
+    if (process_valid(process) && process->state != P_EXITED &&
+        process->state != P_FAULTED) {
         process->exit_status = status;
         process->state = P_EXITED;
     }
     irq_restore(flags);
+}
+
+void process_thread_faulted(process_t *process, u32 vector, u64 error,
+                            u64 rip, u64 address) {
+    if (!process) return;
+    u64 flags = irq_save();
+    if (process_valid(process) && process->state != P_EXITED &&
+        process->state != P_FAULTED) {
+        process->fault_vector = vector;
+        process->fault_error = error;
+        process->fault_rip = rip;
+        process->fault_address = address;
+        process->state = P_FAULTED;
+    }
+    irq_restore(flags);
+}
+
+u32 process_fault_vector(const process_t *process) {
+    u64 flags = irq_save();
+    u32 value = process_valid(process) && process->state == P_FAULTED
+        ? process->fault_vector : 0xffffffffU;
+    irq_restore(flags);
+    return value;
+}
+
+u64 process_fault_error(const process_t *process) {
+    u64 flags = irq_save();
+    u64 value = process_valid(process) && process->state == P_FAULTED
+        ? process->fault_error : 0;
+    irq_restore(flags);
+    return value;
+}
+
+u64 process_fault_rip(const process_t *process) {
+    u64 flags = irq_save();
+    u64 value = process_valid(process) && process->state == P_FAULTED
+        ? process->fault_rip : 0;
+    irq_restore(flags);
+    return value;
+}
+
+u64 process_fault_address(const process_t *process) {
+    u64 flags = irq_save();
+    u64 value = process_valid(process) && process->state == P_FAULTED
+        ? process->fault_address : 0;
+    irq_restore(flags);
+    return value;
 }
 
 u32 process_live_count(void) {
@@ -138,7 +190,9 @@ u32 process_reap_exited(void) {
     u64 flags = irq_save();
     for (u32 i = 0; i < PROCESS_MAX; ++i) {
         struct process *process = &processes[i];
-        if (!process->used || process->state != P_EXITED) continue;
+        if (!process->used ||
+            (process->state != P_EXITED && process->state != P_FAULTED))
+            continue;
         thread_t *thread = process->main_thread;
         if (!thread || thread->process != process || thread == current() ||
             thread->state != T_DEAD || thread->stack_va || thread->stack_pa ||
@@ -150,8 +204,13 @@ u32 process_reap_exited(void) {
             continue;
         thread->space = NULL;
         thread->process = NULL;
-        kprintf("proc: reaped process %u (%s), exit=%lx\n",
-                process->id, process->name, process->exit_status);
+        if (process->state == P_FAULTED)
+            kprintf("proc: reaped faulted process %u (%s), vector=%u rip=%lx\n",
+                    process->id, process->name, process->fault_vector,
+                    process->fault_rip);
+        else
+            kprintf("proc: reaped process %u (%s), exit=%lx\n",
+                    process->id, process->name, process->exit_status);
         memset(process, 0, sizeof(*process));
         ++reaped_total;
         ++reaped;
